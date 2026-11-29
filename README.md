@@ -3,6 +3,15 @@
 
 <img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/6b02d207-f594-47a8-a430-873ddf913c92" />
 
+[![GitHub stars](https://img.shields.io/github/stars/GeniusPilot2016/nospeaker-windows?style=social)](https://github.com/GeniusPilot2016/nospeaker-windows/stargazers)
+[![Downloads](https://img.shields.io/github/downloads/GeniusPilot2016/nospeaker-windows/total?style=flat-square)](https://github.com/GeniusPilot2016/nospeaker-windows/releases)
+[![License](https://img.shields.io/github/license/GeniusPilot2016/nospeaker-windows?style=flat-square)](https://github.com/GeniusPilot2016/nospeaker-windows/blob/main/LICENSE)
+[![Top language](https://img.shields.io/github/languages/top/GeniusPilot2016/nospeaker-windows?style=flat-square)](https://github.com/GeniusPilot2016/nospeaker-windows)
+[![Last commit](https://img.shields.io/github/last-commit/GeniusPilot2016/nospeaker-windows?style=flat-square)](https://github.com/GeniusPilot2016/nospeaker-windows/commits/master)
+[![Issues](https://img.shields.io/github/issues-raw/GeniusPilot2016/nospeaker-windows?style=flat-square)](https://github.com/GeniusPilot2016/nospeaker-windows/issues)
+[![PRs](https://img.shields.io/github/issues-pr/GeniusPilot2016/nospeaker-windows?style=flat-square)](https://github.com/GeniusPilot2016/nospeaker-windows/pulls)
+[![GitHub forks](https://img.shields.io/github/forks/GeniusPilot2016/nospeaker-windows?style=social)](https://github.com/GeniusPilot2016/nospeaker-windows/network/members)
+
 **A Windows port of NO SPEAKER that uses your PC's built-in system speaker instead of a device's haptic motor.**
 
 ## Downloads
