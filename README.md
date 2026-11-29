@@ -205,6 +205,4 @@ Please include a clear description of any changes and testing performed.
 
 ---
 
-**Repository:** [GeniusPilot2016/nospeaker-windows](https://github.com/GeniusPilot2016/nospeaker-windows)
-
 Made with ❤️ for Windows.
