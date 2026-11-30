@@ -207,7 +207,7 @@ static class Program
                 if (sweepOnly) { Console.WriteLine("sweeping 100 Hz => 3 kHz..."); Play(Sweep(5)); }
                 if (args.Count > 0)
                 {
-                    var text = string.Join(' ', args);
+                    var text = FilterUserSpeech(string.Join(' ', args));
                     Console.WriteLine($"speaker: “{Clean(text)}”");
                     Play(RenderSpeech(text), text);
                 }
@@ -468,6 +468,7 @@ static class Program
             string trying = tips[n % tips.Length];
             var text = ReadInputLine("  > ", trying).Trim();
             if (text.Length == 0 || Quit) break;
+            text = FilterUserSpeech(text);
             Play(RenderSpeech(text), text);
         }
         KeysEnabled = true;
@@ -1014,7 +1015,7 @@ static class Program
             Console.ForegroundColor = ConsoleColor.Cyan;
             Console.WriteLine("  === NOSPEAKER · CREDITS ===");
             Console.ForegroundColor = ConsoleColor.White;
-            Console.WriteLine("  Developed by  : GeniusPilot2016");
+            Console.WriteLine("  Developed by  : GeniusPilot2016, which is developer of NeoBleeper");
             Console.WriteLine("  Aim           : Mockup of https://github.com/os6/nospeaker");
             Console.WriteLine("  Audio & Synth : 8-bit PCM via PWM (port 0x61)");
             Console.WriteLine("  Voice Engine  : Windows System.Speech");
@@ -2037,4 +2038,40 @@ static class Program
         return "v" + (cleanVersion ?? "?.?.?");
     }
 
+    static readonly string[] ForbiddenWordReplies =
+    {
+        "I'm a motherboard, not a sailor.",
+        "Watch your language. My circuits have standards.",
+        "Beep happens. Let's keep it clean.",
+        "My BIOS did not approve that message.",
+        "I speak in beeps, not bad words.",
+        "Error 403. Language not permitted.",
+        "Even my tiny speaker has manners.",
+        "Keep it clean. I'm running on low voltage.",
+        "That sentence failed its POST.",
+        "No speaker, no swearing, no problem."
+    };
+
+    static int LastForbiddenWordReply = -1;
+
+    // Filter before both speech synthesis and caption/output generation.
+    static string FilterUserSpeech(string text)
+    {
+        if (!DoesStringContainForbiddenWords(text)) return text;
+
+        // Avoid repeating the previous response on consecutive detections.
+        int index = Random.Shared.Next(ForbiddenWordReplies.Length -
+            (LastForbiddenWordReply >= 0 ? 1 : 0));
+        if (LastForbiddenWordReply >= 0 && index >= LastForbiddenWordReply)
+            index++;
+        LastForbiddenWordReply = index;
+        return ForbiddenWordReplies[index];
+    }
+
+    static bool DoesStringContainForbiddenWords(string input)
+    {
+        var filter = new ProfanityFilter.ProfanityFilter();
+        string censored = filter.CensorString(input);
+        return !string.Equals(input, censored, StringComparison.OrdinalIgnoreCase);
+    }
 }
