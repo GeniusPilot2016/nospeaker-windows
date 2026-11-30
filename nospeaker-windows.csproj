@@ -9,6 +9,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <PackageReference Include="Profanity.Detector" Version="0.1.8" />
     <PackageReference Include="System.Speech" Version="11.0.0" />
   </ItemGroup>
 
