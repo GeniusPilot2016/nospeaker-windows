@@ -16,12 +16,11 @@
 
 ## Downloads
 
-**Latest release: v1.0.0**
 
-Download **NO SPEAKER for Windows v1.0.0** from the [GitHub Releases](https://github.com/GeniusPilot2016/nospeaker-windows/releases) page.
+Download **NO SPEAKER for Windows** from the [GitHub Releases](https://github.com/GeniusPilot2016/nospeaker-windows/releases) page.
 
 1. Open the [Releases page](https://github.com/GeniusPilot2016/nospeaker-windows/releases).
-2. Download the `v1.0.0` release asset.
+2. Download the release asset.
 3. Extract the downloaded archive, if applicable.
 4. Follow the installation instructions below.
 
