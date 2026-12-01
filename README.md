@@ -1,3 +1,18 @@
+```text
+     _   __ ____      _____  ____   ______ ___     __ __  ______ ____  
+    / | / // __ \    / ___/ / __ \ / ____//   |   / //_/ / ____// __ \ 
+   /  |/ // / / /    \__ \ / /_/ // __/  / /| |  / ,<   / __/  / /_/ /
+  / /|  // /_/ /    ___/ // ____// /___ / ___ | / /| | / /___ / _, _/  
+ /_/ |_/ \____/    /____//_/    /_____//_/  |_|/_/ |_|/_____//_/ |_|     
+     ____              _       ___           __                      
+    / __/__  _____    | |     / (_)___  ____/ /___ _      _______     
+   / /_/ _ \/ ___/    | | /| / / / __ \/ __  / __ \ | /| / / ___/  
+  / __/ /_/ / /       | |/ |/ / / / / / /_/ / /_/ / |/ |/ (__  )  
+ /_/  \____/_/        |__/|__/_/_/ /_/\__,_/\____/|__/|__/____/  
+                                                                  
+    voice synthesis => PC speaker PWM (Windows port, experimental)
+```
+
 # NO SPEAKER for Windows
 
 **Experimental Windows port of NO SPEAKER: voice synthesis through a compatible PC system speaker using PWM.** Unlike the original device workflow, this port targets a computer's built-in motherboard speaker. It is a hardware-dependent project, not a replacement for ordinary desktop audio output.
