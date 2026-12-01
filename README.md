@@ -1,18 +1,6 @@
-```text
-     _   __ ____      _____  ____   ______ ___     __ __  ______ ____  
-    / | / // __ \    / ___/ / __ \ / ____//   |   / //_/ / ____// __ \ 
-   /  |/ // / / /    \__ \ / /_/ // __/  / /| |  / ,<   / __/  / /_/ /
-  / /|  // /_/ /    ___/ // ____// /___ / ___ | / /| | / /___ / _, _/  
- /_/ |_/ \____/    /____//_/    /_____//_/  |_|/_/ |_|/_____//_/ |_|     
-     ____              _       ___           __                      
-    / __/__  _____    | |     / (_)___  ____/ /___ _      _______     
-   / /_/ _ \/ ___/    | | /| / / / __ \/ __  / __ \ | /| / / ___/  
-  / __/ /_/ / /       | |/ |/ / / / / / /_/ / /_/ / |/ |/ (__  ) 
- /_/  \____/_/        |__/|__/_/_/ /_/\__,_/\____/|__/|__/____/  
-                                                                  
-    voice synthesis => PC speaker PWM (Windows port, experimental)
-```
 # NO SPEAKER for Windows
+
+**Experimental Windows port of NO SPEAKER: voice synthesis through a compatible PC system speaker using PWM.** Unlike the original device workflow, this port targets a computer's built-in motherboard speaker. It is a hardware-dependent project, not a replacement for ordinary desktop audio output.
 
 <img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/6b02d207-f594-47a8-a430-873ddf913c92" />
 
@@ -25,196 +13,88 @@
 [![PRs](https://img.shields.io/github/issues-pr/GeniusPilot2016/nospeaker-windows?style=flat-square)](https://github.com/GeniusPilot2016/nospeaker-windows/pulls)
 [![GitHub forks](https://img.shields.io/github/forks/GeniusPilot2016/nospeaker-windows?style=social)](https://github.com/GeniusPilot2016/nospeaker-windows/network/members)
 
-**A Windows port of NO SPEAKER that uses your PC's built-in system speaker instead of a device's haptic motor.**
+## Download
 
-## Downloads
+The latest release is **[NO SPEAKER for Windows 1.1.0](https://github.com/GeniusPilot2016/nospeaker-windows/releases/tag/1.1.0)**. Download the [Windows x64 ZIP](https://github.com/GeniusPilot2016/nospeaker-windows/releases/download/1.1.0/nospeaker-windows-1.1.0-x64.zip), or browse [all releases](https://github.com/GeniusPilot2016/nospeaker-windows/releases).
 
+### Before you run it
 
-Download **NO SPEAKER for Windows** from the [GitHub Releases](https://github.com/GeniusPilot2016/nospeaker-windows/releases) page.
+- This app requires compatible PC-speaker hardware and the [PawnIO](https://github.com/namazso/PawnIO) dependency. Hardware compatibility can vary; not every Windows PC has a usable system speaker.
+- Install PawnIO separately, following its official installation instructions. The application expects `PawnIOLib.dll` at `C:\Program Files\PawnIO\PawnIOLib.dll`.
+- The application uses low-level hardware access. Only install PawnIO and run the app if you understand and trust the software and its permissions. Follow any privilege requirements documented by PawnIO.
 
-1. Open the [Releases page](https://github.com/GeniusPilot2016/nospeaker-windows/releases).
-2. Download the release asset.
-3. Extract the downloaded archive, if applicable.
-4. Follow the installation instructions below.
+### Run the release
 
-> **Note:** PawnIO must be installed separately. It is not bundled with the application.
+1. Download and extract the ZIP.
+2. Install PawnIO separately if it is not already installed.
+3. Run the application from the extracted folder.
 
-## Features
+This project is experimental. It may not work with your hardware or configuration, and it may contain bugs. Review the [release notes](https://github.com/GeniusPilot2016/nospeaker-windows/releases) before updating.
 
-- **Windows support:** A Windows-native implementation of NO SPEAKER.
-- **System speaker output:** Uses the PC's system speaker instead of a haptic motor.
-- **Hardware-level access:** Uses PawnIO for low-level hardware communication.
-- **Speech support:** Includes the .NET `System.Speech` library.
-- **Lightweight implementation:** Written in C# using modern .NET.
+## What it does
 
-## Requirements
+NO SPEAKER for Windows is a C# implementation that combines speech synthesis through .NET's `System.Speech` with PWM output to a compatible system speaker. PawnIO provides the low-level hardware communication. It is intended for experimentation with PC-speaker audio, not general-purpose speakers or headphones.
 
-Before running the application, make sure you have:
+## Build from source
 
-- Windows.
-- [PawnIO](https://github.com/namazso/PawnIO) installed.
-- Administrator privileges if required by your PawnIO installation or hardware access configuration.
+### Requirements
 
-### PawnIO dependency
+- Windows
+- .NET 10 SDK
+- PawnIO and compatible hardware to run the application
 
-This project uses `PawnIOLib.dll` to communicate with PawnIO.
+### Command line
 
-The application checks the following location for the native library:
-
-```text
-C:\Program Files\PawnIO\PawnIOLib.dll
+```bash
+git clone https://github.com/GeniusPilot2016/nospeaker-windows.git
+cd nospeaker-windows
+dotnet restore
+dotnet build -c Release
+dotnet run -c Release
 ```
 
-Make sure PawnIO is properly installed before launching the application.
-
-## Installation
-
-### Option 1: Download a release
-
-1. Visit the [GitHub Releases](https://github.com/GeniusPilot2016/nospeaker-windows/releases) page.
-2. Download the latest release.
-3. Extract the archive if necessary.
-4. Install PawnIO separately.
-5. Run the application.
-
-### Option 2: Build from source
-
-1. Clone the repository:
-
-   ```bash
-   git clone https://github.com/GeniusPilot2016/nospeaker-windows.git
-   ```
-
-2. Navigate to the project directory:
-
-   ```bash
-   cd nospeaker-windows
-   ```
-
-3. Restore dependencies:
-
-   ```bash
-   dotnet restore
-   ```
-
-4. Build the project:
-
-   ```bash
-   dotnet build -c Release
-   ```
-
-5. Run the application:
-
-   ```bash
-   dotnet run -c Release
-   ```
-
-### Option 3: Publish a standalone build
-
-To publish the application for 64-bit Windows:
+To publish a self-contained x64 build:
 
 ```bash
 dotnet publish -c Release -r win-x64 --self-contained true
 ```
 
-The published application will be available under:
+The published files are written to `bin/Release/net10.0/win-x64/publish/`. A self-contained publish includes the .NET runtime, but it does not include PawnIO; install that dependency separately.
 
-```text
-bin/Release/net10.0/win-x64/publish/
-```
+### Visual Studio
 
-> Publishing as self-contained includes the .NET runtime but does not bundle the external PawnIO installation.
-
-## Building with Visual Studio
-
-You can also build the project using Visual Studio:
-
-1. Install Visual Studio with .NET 10 development support.
-2. Clone or download this repository.
-3. Open `nospeaker-windows.slnx`.
-4. Select the Release configuration.
-5. Build and run the project.
-
-## Project Structure
-
-```text
-nospeaker-windows/
-├── Resources/
-├── PawnIOWrapper.cs
-├── Program.cs
-├── SystemSpeakerUtility.cs
-├── Resources.Designer.cs
-├── Resources.resx
-├── app.manifest
-├── nospeaker-windows.csproj
-├── nospeaker-windows.slnx
-├── LICENSE.txt
-└── README.md
-```
-
-### Main components
-
-| File | Description |
-|---|---|
-| `Program.cs` | Main application logic |
-| `SystemSpeakerUtility.cs` | System speaker functionality |
-| `PawnIOWrapper.cs` | Native PawnIO library integration |
-| `app.manifest` | Windows application manifest |
-| `Resources.resx` | Application resources |
-
-## Technologies
-
-- C#
-- .NET 10
-- System.Speech
-- PawnIO
+Install Visual Studio with .NET 10 development support, open `nospeaker-windows.slnx`, select the Release configuration, and build the solution. PawnIO is still required to run the application on compatible hardware.
 
 ## Troubleshooting
 
 ### PawnIO library not found
 
-- Verify that PawnIO is installed.
-- Check that `PawnIOLib.dll` exists in `C:\Program Files\PawnIO`.
-- Ensure that the installed PawnIO version is compatible with your system.
+- Confirm that PawnIO is installed using its official instructions.
+- Check that `C:\Program Files\PawnIO\PawnIOLib.dll` exists.
+- Check PawnIO's documentation for compatibility and permissions requirements.
 
-### Application fails to access hardware
+### No sound or hardware access fails
 
-- Check your PawnIO installation.
-- Verify that the required driver and services are functioning.
-- Try running the application with the necessary permissions.
+- Confirm that your PC has a compatible system speaker and that it is enabled and connected.
+- Check the PawnIO installation and any required driver or service status.
+- Review the error message and open an [issue](https://github.com/GeniusPilot2016/nospeaker-windows/issues) with your Windows version, hardware model, reproduction steps, and relevant logs. Do not include sensitive information.
 
 ### Build errors
 
 - Verify that the .NET 10 SDK is installed.
-- Restore NuGet dependencies:
+- Run `dotnet restore`, then `dotnet build -c Release`.
 
-  ```bash
-  dotnet restore
-  ```
+## Contributing and support
 
-- Rebuild the project:
+Bug reports, testing feedback, and contributions are welcome. Before opening an issue, check for an existing report. Include your Windows version, PC or motherboard model, steps to reproduce, expected and actual behavior, and relevant error messages. Please do not claim hardware compatibility without testing it.
 
-  ```bash
-  dotnet build -c Release
-  ```
+- [Report a bug or request a feature](https://github.com/GeniusPilot2016/nospeaker-windows/issues)
+- [Browse releases](https://github.com/GeniusPilot2016/nospeaker-windows/releases)
 
-## License
+## Project details
 
-This project is licensed under the **GNU General Public License v3.0 (GPL-3.0)**.
-
-See [LICENSE.txt](LICENSE.txt) for the full license text.
-
-## Contributing
-
-Contributions, bug reports, and suggestions are welcome!
-
-1. Fork this repository.
-2. Create a feature branch.
-3. Make your changes.
-4. Submit a pull request.
-
-Please include a clear description of any changes and testing performed.
-
----
-
-Made with ❤️ for Windows.
+- **Language:** C#
+- **Framework:** .NET 10
+- **Speech synthesis:** `System.Speech`
+- **Hardware interface:** PawnIO
+- **License:** [GNU General Public License v3.0](LICENSE.txt)
