@@ -16,7 +16,7 @@
 
 // nospeaker · Windows port (experimental)
 //
-// Renders speech, tones, melody, and beat to 8-bit PCM and plays them through the motherboard PC speaker
+// Renders speech, tones, melody, MIDI files, and beat to 8-bit PCM and plays them through the motherboard PC speaker
 // with SystemSpeakerUtility.PlayPCMSoundAsPWM (PawnIO PcSpeaker module, software PWM on port 0x61).
 //
 // Speech: Windows' own voice (System.Speech) renders each line into memory instead of macOS `say`.
@@ -29,6 +29,7 @@
 //   nospeaker                  the show
 //   nospeaker "any words"      say something
 //   nospeaker --sweep          a rising tone
+//   --midi <file.mid>          play a Standard MIDI File (.mid)
 //   --voice <name>             any installed voice
 //   --rate <hz>                PCM sample rate (default 8000, 6000-11025 sensible)
 //   --nocal                    skip timing calibration
@@ -37,6 +38,7 @@
 using nospeaker_windows;
 using System.Diagnostics;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Speech.AudioFormat;
 using System.Speech.Synthesis;
@@ -46,9 +48,19 @@ namespace ConsoleApp1;
 
 static class Program
 {
+    [DllImport("user32.dll")]
+    static extern short GetAsyncKeyState(int vKey);
+
+    [DllImport("user32.dll")]
+    static extern IntPtr GetForegroundWindow();
+
+    [DllImport("kernel32.dll")]
+    static extern IntPtr GetConsoleWindow();
+
     static int Rate = 8000;            // rate the audio is synthesised at
     static int PlayRate = 8000;        // rate handed to the PWM player (calibrated)
     static string? VoiceName;
+    static string? MidiPath;
     static volatile bool Quit;
     static volatile bool Stop;         // stops the key/redraw thread (separate from Quit, which only skips parts)
     static volatile bool KeysEnabled = true;
@@ -73,8 +85,40 @@ static class Program
     static string CurrentPlaceholder = "";
     static readonly StringBuilder InputBuffer = new();
 
+    // Your Turn polyphonic keyboard synth state
+    record struct PianoKeyDef(ConsoleKey Key, char CharKey, string Note, bool IsSharp);
+    static readonly PianoKeyDef[] SynthKeys =
+    {
+        new(ConsoleKey.A, 'A', "C5", false),
+        new(ConsoleKey.W, 'W', "C#5", true),
+        new(ConsoleKey.S, 'S', "D5", false),
+        new(ConsoleKey.E, 'E', "D#5", true),
+        new(ConsoleKey.D, 'D', "E5", false),
+        new(ConsoleKey.F, 'F', "F5", false),
+        new(ConsoleKey.T, 'T', "F#5", true),
+        new(ConsoleKey.G, 'G', "G5", false),
+        new(ConsoleKey.Y, 'Y', "G#5", true),
+        new(ConsoleKey.H, 'H', "A5", false),
+        new(ConsoleKey.U, 'U', "A#5", true),
+        new(ConsoleKey.J, 'J', "B5", false),
+        new(ConsoleKey.K, 'K', "C6", false),
+    };
+    static readonly object SynthLock = new();
+    static readonly bool[] HeldSynthKeys = new bool[13];
+    static volatile string ActiveSynthChord = "";
+
+    // MIDI playback state & visualization events
+    record struct MidiNoteEvent(int MidiNote, double StartSec, double DurationSec, float Velocity, bool IsPercussion = false);
+    static readonly List<MidiNoteEvent> ActiveMidiNotes = new();
+    static volatile string ActiveMidiTitle = "";
+    static string? LoadedMidiPath;
+    static List<MidiNoteEvent> LoadedMidiEvents = new();
+    static double LoadedMidiDurationSec;
+    static string LoadedMidiTitle = "";
+    static volatile bool MidiManualStop;
+
     // Live visuals (animation thread): what scene is on, what is playing right now, and the show's constants
-    enum Scene { Intro, Heart, Talk, Sweep, Sing, Beat, Say, Credits }
+    enum Scene { Intro, Heart, Talk, Sweep, Sing, Midi, Beat, YourTurn, Say, Credits }
     struct VCell { public char Ch; public ConsoleColor Fg, Bg; }
 
     const int VizRows = 8, VizMaxW = 96, VizX = 3;
@@ -110,8 +154,6 @@ static class Program
     static volatile double[]? CapW;        // cumulative weight of the caption's characters
     static double CapStart;                // where the spoken line starts inside what is playing (rap: 1 bar in)
 
-    /// One snapshot of the window size and every row/column derived from it.
-    /// All drawing code receives the same Layout, so a resize in the middle of a redraw can't mix two sizes.
     readonly record struct Layout(int W, int H)
     {
         public bool TooSmall => W < 24 || H < 10;
@@ -124,8 +166,6 @@ static class Program
         public int StageRow => Math.Clamp(FrameBottom - 3, 2, Math.Max(2, FrameBottom - 1));
         public int PromptRow => Math.Max(2, FrameBottom - 1);
 
-        // The step window: 13 rows (title bar, 8 rows of visual, divider, 2 caption rows, bottom edge) + 1 row of shadow.
-        // It sits above the prompt row and replaces the old stage text.
         public bool HasViz => !TooSmall && InnerW >= 28 && FrameBottom - 16 >= FrameTop + 1;
         public int WinBottom => FrameBottom - 3;
         public int WinTop => WinBottom - 12;
@@ -139,11 +179,11 @@ static class Program
         "   / | / // __ \\    / ___/ / __ \\ / ____//   |   / //_/ / ____// __ \\",
         "  /  |/ // / / /    \\__ \\ / /_/ // __/  / /| |  / ,<   / __/  / /_/ /",
         " / /|  // /_/ /    ___/ // ____// /___ / ___ | / /| | / /___ / _, _/",
-        "/_/ |_| \\____/    /____//_/    /_____//_/  |_|/_/ |_|/_____//_/ |_|" ,
+        "/_/ |_/ \\____/    /____//_/    /_____//_/  |_|/_/ |_|/_____//_/ |_|" ,
         "                                                                   ",
         "    ____              _       ___           __",
-        "   / __/__  _____    | |     / (_)___  ____/ /___ _      _______",
-        "  / /_/ _ \\/ ___/    | | /| / / / __ \\/ __  / __ \\ | /| / / ___/",
+        "   / __/___  _____   | |     / (_)___  ____/ /___ _      _______",
+        "  / /_/ _  \\/ ___/   | | /| / / / __ \\/ __  / __ \\ | /| / / ___/",
         " / __/ /_/ / /       | |/ |/ / / / / / /_/ / /_/ / |/ |/ (__  )",
         "/_/  \\____/_/        |__/|__/_/_/ /_/\\__,_/\\____/|__/|__/____/",
         "                                                                ",
@@ -161,6 +201,7 @@ static class Program
         bool noCal = Flag(args, "--nocal");
         bool plain = Flag(args, "--plain");
         VoiceName = Option(args, "--voice");
+        MidiPath = Option(args, "--midi");
         var rateText = Option(args, "--rate");
         if (rateText != null && int.TryParse(rateText, out var r)) Rate = Math.Clamp(r, 4000, 16000);
         PlayRate = Rate;
@@ -170,8 +211,6 @@ static class Program
 
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; Quit = true; SystemSpeakerUtility.StopRequested = true; };
 
-        // The console's default OEM code page (437/850) best-fit-maps some Unicode glyphs (… • ♪ ♥) to control
-        // bytes, and a BEL (0x07) makes Windows play its default "ding". Write UTF-8 instead.
         if (!Console.IsOutputRedirected)
         {
             try { Console.OutputEncoding = new UTF8Encoding(false); } catch { }
@@ -201,6 +240,12 @@ static class Program
         try
         {
             if (!noCal) Calibrate();
+
+            if (!string.IsNullOrWhiteSpace(MidiPath))
+            {
+                PlayStandaloneMidi(MidiPath!);
+                return 0;
+            }
 
             if (sweepOnly || args.Count > 0)
             {
@@ -262,7 +307,6 @@ static class Program
             new[] { "PawnIO is not loaded.", "PawnIO driver/DLL is not available." },
             "PawnIO is not loaded.");
 
-    /// Shows a DOS-style modal and waits for Enter/Space. Redraws completely if the window is resized meanwhile.
     static void ShowDialogAndWait(string topRight, string title, string[] msgLines, string plainMessage)
     {
         if (Console.IsOutputRedirected)
@@ -294,7 +338,6 @@ static class Program
                     {
                         SyncBuffer(w, h);
                         DrawDialog(w, h, topRight, title, msgLines);
-                        // only remember the size if it did not change while we were drawing
                         if (Console.WindowWidth == w && Console.WindowHeight == h) { lastW = w; lastH = h; }
                     }
                     catch (ArgumentOutOfRangeException) { }
@@ -338,7 +381,6 @@ static class Program
         int top = Math.Max(2, (h - boxH) / 2);
         int innerW = boxW - 2;
 
-        // 3D drop shadow (right + bottom)
         Console.ForegroundColor = ConsoleColor.Black;
         Console.BackgroundColor = ConsoleColor.DarkBlue;
         for (int r = top + 1; r <= top + boxH; r++)
@@ -347,7 +389,6 @@ static class Program
             Console.Write(new string('█', boxW));
         }
 
-        // Gray dialog box with single-line border and centered title
         string t = title.Length <= innerW ? title : title[..innerW];
         int padL = (innerW - t.Length) / 2;
         int padR = innerW - t.Length - padL;
@@ -388,11 +429,12 @@ static class Program
 
     static void Help() => Console.WriteLine("""
         NO SPEAKER · for Windows  (PC speaker port, experimental)
-        Plays speech, tones and a beat through the motherboard PC speaker using PWM.
+        Plays speech, tones, MIDI files and a beat through the motherboard PC speaker using PWM.
 
           nospeaker                    the show (space skips a part, q goes to the end)
           nospeaker "any words"        just say something
           nospeaker --sweep            a rising tone
+          --midi <file.mid>            play a full Standard MIDI File (.mid) procedurally
           --voice <name>               an installed Windows voice
           --rate <hz>                  PCM sample rate, default 8000
           --nocal                      skip timing calibration
@@ -412,7 +454,7 @@ static class Program
 
     // ---------------------------------------------------------------- the show
 
-    const int Parts = 9;
+    const int Parts = 10;
 
     static void Show(bool plain)
     {
@@ -424,13 +466,17 @@ static class Program
 
         string greeting = GreetingLine();
         const string rapLine = "No speaker. No wires. Just a beep and a beat.";
-        const string turnLine = "Your turn. Type something.";
+        const string turnLine = "Your turn. Hold keys to play chords.";
+        const string sayIntroLine = "Say anything. Type a line and I'll speak it.";
+        const string midiIntroLine = "MIDI player ready. Type a MIDI file path and press enter, or press enter to skip.";
         const string byeLine = "Okay. Back to beeping.";
 
         Part(1, "LOADING", "preparing the voice...");
         var vGreeting = RenderSpeech(greeting); LoadDone = 1;
         var vRap = RenderSpeech(rapLine); LoadDone = 2;
-        var vTurn = RenderSpeech(turnLine); LoadDone = 3;
+        var vTurn = RenderSpeech(turnLine);
+        var vSayIntro = RenderSpeech(sayIntroLine); LoadDone = 3;
+        var vMidiIntro = RenderSpeech(midiIntroLine);
         var vBye = RenderSpeech(byeLine); LoadDone = 4;
         Pause(0.5);
 
@@ -438,9 +484,10 @@ static class Program
         if (!Quit) { Part(3, "FIRST WORDS", ""); Play(vGreeting, greeting); Pause(0.5); }
         if (!Quit) { Part(4, "SWEEP", "100 Hz => 3 kHz"); Play(Sweep(SweepSeconds)); Pause(0.3); }
         if (!Quit) { Part(5, "MELODY", "♪ an original hook"); Play(Melody()); Pause(0.3); }
-        if (!Quit) { Part(6, "BEAT + RAP", "92 bpm · kick, snare, hats and bass from one speaker"); Play(Groove(GrooveBars, GrooveRapBar, vRap), rapLine, vRap, GrooveRapBar * 16 * 15.0 / GrooveBpm); Pause(0.3); }
-        if (!Quit) { Part(7, "YOUR TURN", ""); Play(vTurn, turnLine); }
-        if (!Quit) { Part(8, "SAY ANYTHING", "empty line = credits (5 lines max)"); SayAnything(); }
+        if (!Quit) { Part(6, "MIDI PLAYER", "enter .mid path (blank = skip)"); MidiPlayerStep(vMidiIntro, midiIntroLine, MidiPath); Pause(0.3); }
+        if (!Quit) { Part(7, "BEAT + RAP", "92 bpm · kick, snare, hats and bass from one speaker"); Play(Groove(GrooveBars, GrooveRapBar, vRap), rapLine, vRap, GrooveRapBar * 16 * 15.0 / GrooveBpm); Pause(0.3); }
+        if (!Quit) { Part(8, "YOUR TURN", "A W S E D F T G Y H U J K · poly synth"); YourTurnSynth(vTurn, turnLine); }
+        if (!Quit) { Part(9, "SAY ANYTHING", "empty line = credits (5 lines max)"); SayAnything(vSayIntro, sayIntroLine); }
 
         // Credits
         Quit = false;
@@ -459,9 +506,597 @@ static class Program
         PrintCredits();
     }
 
-    static void SayAnything()
+    static bool IsKeyPressed(ConsoleKey key) => (GetAsyncKeyState((int)key) & 0x8000) != 0;
+
+    static bool IsWindowFocused()
     {
-        KeysEnabled = false;   // the line editor below reads the keyboard itself
+        if (!OperatingSystem.IsWindows()) return true;
+        IntPtr hWnd = GetConsoleWindow();
+        if (hWnd == IntPtr.Zero) return true;
+        return GetForegroundWindow() == hWnd;
+    }
+
+    static void DrainConsoleKeys()
+    {
+        try
+        {
+            while (Console.KeyAvailable) Console.ReadKey(true);
+        }
+        catch { }
+    }
+
+    static void ClearHeldSynthKeys()
+    {
+        lock (SynthLock)
+        {
+            Array.Clear(HeldSynthKeys);
+            ActiveSynthChord = "";
+        }
+    }
+
+    static void YourTurnSynth(float[] introSpeech, string introCaption)
+    {
+        KeysEnabled = false;
+        ClearHeldSynthKeys();
+        DrainConsoleKeys();
+
+        Play(introSpeech, introCaption);
+
+        const double sliceSec = 0.04;
+        const double maxIdleSec = 20.0;
+        var idleTimer = Stopwatch.StartNew();
+
+        while (!Quit && !Stop && idleTimer.Elapsed.TotalSeconds < maxIdleSec)
+        {
+            if (!IsWindowFocused())
+            {
+                ClearHeldSynthKeys();
+                Thread.Sleep(25);
+                continue;
+            }
+
+            if (IsKeyPressed(ConsoleKey.Q) || IsKeyPressed(ConsoleKey.Escape))
+            {
+                ClearHeldSynthKeys();
+                Quit = true;
+                break;
+            }
+
+            if (IsKeyPressed(ConsoleKey.Spacebar) || IsKeyPressed(ConsoleKey.Enter))
+            {
+                ClearHeldSynthKeys();
+                while (!Quit && !Stop && IsWindowFocused() &&
+                       (IsKeyPressed(ConsoleKey.Spacebar) || IsKeyPressed(ConsoleKey.Enter)))
+                {
+                    Thread.Sleep(15);
+                }
+                DrainConsoleKeys();
+                break;
+            }
+
+            var pressedNotes = new List<(string Note, double Freq)>();
+            var activeLabels = new List<string>();
+
+            lock (SynthLock)
+            {
+                for (int i = 0; i < SynthKeys.Length; i++)
+                {
+                    bool down = IsKeyPressed(SynthKeys[i].Key);
+                    HeldSynthKeys[i] = down;
+                    if (down)
+                    {
+                        pressedNotes.Add((SynthKeys[i].Note, Hz(SynthKeys[i].Note)));
+                        activeLabels.Add(SynthKeys[i].Note);
+                    }
+                }
+                ActiveSynthChord = activeLabels.Count > 0 ? string.Join(" + ", activeLabels) : "";
+            }
+
+            if (pressedNotes.Count > 0)
+            {
+                idleTimer.Restart();
+                var chordPcm = SynthPolySlice(pressedNotes, sliceSec);
+                Play(chordPcm);
+            }
+            else
+            {
+                Thread.Sleep(15);
+            }
+        }
+
+        ClearHeldSynthKeys();
+        DrainConsoleKeys();
+        KeysEnabled = true;
+    }
+
+    static float[] SynthPolySlice(List<(string Note, double Freq)> notes, double seconds)
+    {
+        int n = Math.Max(1, (int)(seconds * Rate));
+        var mix = new float[n];
+        double voiceGain = 0.85 / Math.Sqrt(Math.Max(1, notes.Count));
+
+        foreach (var (_, freq) in notes)
+        {
+            double phase = 0;
+            for (int i = 0; i < n; i++)
+            {
+                phase += freq / Rate;
+                mix[i] += (float)(voiceGain * Math.Sin(2 * Math.PI * phase));
+            }
+        }
+
+        for (int i = 0; i < n; i++)
+        {
+            mix[i] = (float)Math.Tanh(mix[i] * 1.15);
+        }
+        return mix;
+    }
+
+    // ---------------------------------------------------------------- MIDI file player (procedural full-length)
+
+    static bool LoadMidiFile(string path, out string error)
+    {
+        error = "";
+        string cleanPath = path.Trim().Trim('"');
+        if (!File.Exists(cleanPath))
+        {
+            error = $"MIDI file not found: {cleanPath}";
+            return false;
+        }
+
+        var events = ParseStandardMidiFile(cleanPath, out var trackName);
+        if (events.Count == 0)
+        {
+            error = $"No MIDI events found in: {cleanPath}";
+            return false;
+        }
+
+        LoadedMidiPath = cleanPath;
+        LoadedMidiEvents = events;
+        LoadedMidiTitle = !string.IsNullOrWhiteSpace(trackName)
+            ? $"{Path.GetFileName(cleanPath)} ({trackName.Trim()})"
+            : Path.GetFileName(cleanPath);
+        LoadedMidiDurationSec = events.Max(e => e.StartSec + (e.IsPercussion ? Math.Min(0.16, e.DurationSec) : e.DurationSec)) + 0.25;
+
+        ActiveMidiTitle = LoadedMidiTitle;
+        lock (ActiveMidiNotes)
+        {
+            ActiveMidiNotes.Clear();
+            ActiveMidiNotes.AddRange(events);
+        }
+        return true;
+    }
+
+    static void PlayStandaloneMidi(string path)
+    {
+        if (!LoadMidiFile(path, out var error))
+        {
+            Console.Error.WriteLine(error);
+            return;
+        }
+
+        var pcm = RenderProceduralMidiPcm(LoadedMidiEvents, out var dur, maxVoices: 3);
+        LoadedMidiDurationSec = dur;
+        Console.WriteLine($"playing full procedural MIDI: {LoadedMidiTitle} ({LoadedMidiEvents.Count} events, {dur:0.0}s)...");
+        Play(pcm, LoadedMidiTitle);
+    }
+
+    static void MidiPlayerStep(float[] introSpeech, string introCaption, string? configuredPath)
+    {
+        KeysEnabled = false;
+        Play(introSpeech, introCaption);
+        if (Quit || Stop)
+        {
+            KeysEnabled = true;
+            return;
+        }
+
+        string? chosenPath = !string.IsNullOrWhiteSpace(configuredPath)
+            ? configuredPath.Trim().Trim('"')
+            : null;
+
+        while (!Quit && !Stop && string.IsNullOrWhiteSpace(chosenPath))
+        {
+            string typed = ReadInputLine("  MIDI> ", "C:\\path\\to\\song.mid").Trim().Trim('"');
+            if (Quit || Stop)
+            {
+                KeysEnabled = true;
+                return;
+            }
+
+            if (string.IsNullOrWhiteSpace(typed))
+            {
+                KeysEnabled = true;
+                return;
+            }
+
+            if (LoadMidiFile(typed, out var err))
+            {
+                chosenPath = typed;
+                break;
+            }
+
+            LastCaption = err;
+            RefreshDosStage(typedCaption: LastCaption);
+        }
+
+        if (string.IsNullOrWhiteSpace(chosenPath))
+        {
+            KeysEnabled = true;
+            return;
+        }
+
+        if (LoadedMidiEvents.Count == 0 && !LoadMidiFile(chosenPath!, out var loadErr))
+        {
+            LastCaption = loadErr;
+            RefreshDosStage(typedCaption: LastCaption);
+            KeysEnabled = true;
+            return;
+        }
+
+        var fullPcm = RenderProceduralMidiPcm(LoadedMidiEvents, out var fullDur, maxVoices: 3);
+        LoadedMidiDurationSec = fullDur;
+        CurrentPartNote = $"♪ {LoadedMidiTitle} · [P] PLAY  [S] STOP";
+        LastCaption = $"Loaded {LoadedMidiTitle} ({fullDur:0.0}s). Press P to Play, S to Stop, or ENTER for next part.";
+        RefreshDosStage(forceRedraw: true);
+
+        bool wantPlay = true;
+        MidiManualStop = false;
+
+        while (!Quit && !Stop)
+        {
+            if (wantPlay)
+            {
+                wantPlay = false;
+                MidiManualStop = false;
+                CurrentPartNote = $"▶ PLAYING {LoadedMidiTitle} · [S] STOP";
+                RefreshDosStage(forceRedraw: true);
+
+                var playTask = Task.Run(() => Play(fullPcm, $"MIDI: {LoadedMidiTitle}"));
+                while (!playTask.IsCompleted && !Quit && !Stop)
+                {
+                    if (Console.KeyAvailable)
+                    {
+                        var k = Console.ReadKey(true).Key;
+                        if (k == ConsoleKey.S)
+                        {
+                            MidiManualStop = true;
+                            SystemSpeakerUtility.StopRequested = true;
+                            break;
+                        }
+                        if (k == ConsoleKey.Q || k == ConsoleKey.Escape)
+                        {
+                            Quit = true;
+                            SystemSpeakerUtility.StopRequested = true;
+                            break;
+                        }
+                        if (k == ConsoleKey.Enter)
+                        {
+                            SystemSpeakerUtility.StopRequested = true;
+                            break;
+                        }
+                    }
+                    Thread.Sleep(25);
+                }
+
+                try { playTask.Wait(); } catch { }
+                SystemSpeakerUtility.StopRequested = false;
+
+                CurrentPartNote = MidiManualStop
+                    ? $"■ STOPPED {LoadedMidiTitle} · [P] PLAY"
+                    : $"♪ {LoadedMidiTitle} · [P] PLAY  [S] STOP";
+                RefreshDosStage(forceRedraw: true);
+                if (Quit || Stop) break;
+            }
+
+            if (Console.KeyAvailable)
+            {
+                var key = Console.ReadKey(true).Key;
+                if (key == ConsoleKey.P)
+                {
+                    wantPlay = true;
+                }
+                else if (key == ConsoleKey.S)
+                {
+                    MidiManualStop = true;
+                    SystemSpeakerUtility.StopRequested = true;
+                    CurrentPartNote = $"■ STOPPED {LoadedMidiTitle} · [P] PLAY";
+                    RefreshDosStage(forceRedraw: true);
+                }
+                else if (key == ConsoleKey.Enter || key == ConsoleKey.Spacebar)
+                {
+                    break;
+                }
+                else if (key == ConsoleKey.Q || key == ConsoleKey.Escape)
+                {
+                    Quit = true;
+                    break;
+                }
+            }
+
+            Thread.Sleep(30);
+        }
+
+        DrainConsoleKeys();
+        KeysEnabled = true;
+    }
+
+    static List<MidiNoteEvent> ParseStandardMidiFile(string path, out string? trackName)
+    {
+        trackName = null;
+        byte[] data = File.ReadAllBytes(path);
+        int pos = 0;
+
+        string ReadChunkId()
+        {
+            if (pos + 4 > data.Length) throw new EndOfStreamException();
+            string s = Encoding.ASCII.GetString(data, pos, 4);
+            pos += 4;
+            return s;
+        }
+
+        uint ReadUInt32BE()
+        {
+            if (pos + 4 > data.Length) throw new EndOfStreamException();
+            uint v = (uint)((data[pos] << 24) | (data[pos + 1] << 16) | (data[pos + 2] << 8) | data[pos + 3]);
+            pos += 4;
+            return v;
+        }
+
+        ushort ReadUInt16BE()
+        {
+            if (pos + 2 > data.Length) throw new EndOfStreamException();
+            ushort v = (ushort)((data[pos] << 8) | data[pos + 1]);
+            pos += 2;
+            return v;
+        }
+
+        uint ReadVarLen(ref int p)
+        {
+            uint val = 0;
+            for (int i = 0; i < 4; i++)
+            {
+                if (p >= data.Length) break;
+                byte b = data[p++];
+                val = (val << 7) | (uint)(b & 0x7F);
+                if ((b & 0x80) == 0) break;
+            }
+            return val;
+        }
+
+        if (ReadChunkId() != "MThd") throw new InvalidDataException("Not a MIDI file.");
+        uint headerLen = ReadUInt32BE();
+        _ = ReadUInt16BE(); // format
+        ushort numTracks = ReadUInt16BE();
+        ushort division = ReadUInt16BE();
+        if (headerLen > 6) pos += (int)(headerLen - 6);
+
+        bool smpte = (division & 0x8000) != 0;
+        int ticksPerQuarter = smpte ? 480 : Math.Max(1, division & 0x7FFF);
+
+        var tempoChanges = new List<(long Tick, double MicrosecondsPerQuarter)>
+        {
+            (0, 500_000.0) // default 120 BPM
+        };
+        var rawNotes = new List<(int Note, long StartTick, long EndTick, float Vel, bool IsPerc)>();
+
+        for (int trk = 0; trk < numTracks && pos + 8 <= data.Length; trk++)
+        {
+            string chunkId = ReadChunkId();
+            uint chunkLen = ReadUInt32BE();
+            int endChunk = (int)Math.Min((long)data.Length, (long)pos + chunkLen);
+
+            if (chunkId != "MTrk")
+            {
+                pos = endChunk;
+                continue;
+            }
+
+            long tick = 0;
+            byte runningStatus = 0;
+            var activeStarts = new Dictionary<(int Ch, int Note), (long StartTick, float Vel)>();
+
+            while (pos < endChunk)
+            {
+                tick += ReadVarLen(ref pos);
+                if (pos >= endChunk) break;
+
+                byte status = data[pos];
+                if (status < 0x80)
+                {
+                    status = runningStatus;
+                }
+                else
+                {
+                    pos++;
+                    if (status < 0xF0) runningStatus = status;
+                }
+
+                if (status == 0xFF)
+                {
+                    if (pos >= endChunk) break;
+                    byte metaType = data[pos++];
+                    uint metaLen = ReadVarLen(ref pos);
+                    int metaEnd = Math.Min(endChunk, pos + (int)metaLen);
+
+                    if (metaType == 0x51 && metaLen >= 3 && pos + 3 <= metaEnd)
+                    {
+                        uint uspq = (uint)((data[pos] << 16) | (data[pos + 1] << 8) | data[pos + 2]);
+                        if (uspq > 0) tempoChanges.Add((tick, uspq));
+                    }
+                    else if (metaType == 0x03 && string.IsNullOrWhiteSpace(trackName) && metaEnd > pos)
+                    {
+                        trackName = Encoding.UTF8.GetString(data, pos, metaEnd - pos);
+                    }
+
+                    pos = metaEnd;
+                }
+                else if (status == 0xF0 || status == 0xF7)
+                {
+                    uint sysexLen = ReadVarLen(ref pos);
+                    pos = Math.Min(endChunk, pos + (int)sysexLen);
+                }
+                else
+                {
+                    int evType = status & 0xF0;
+                    int ch = status & 0x0F;
+                    int d1 = pos < endChunk ? data[pos++] : 0;
+                    int d2 = (evType == 0xC0 || evType == 0xD0) ? 0 : (pos < endChunk ? data[pos++] : 0);
+
+                    if (evType == 0x90 && d2 > 0)
+                    {
+                        activeStarts[(ch, d1)] = (tick, Math.Clamp(d2 / 127f, 0.2f, 1.0f));
+                    }
+                    else if (evType == 0x80 || (evType == 0x90 && d2 == 0))
+                    {
+                        if (activeStarts.TryGetValue((ch, d1), out var started))
+                        {
+                            activeStarts.Remove((ch, d1));
+                            long durTicks = Math.Max(1, tick - started.StartTick);
+                            rawNotes.Add((d1, started.StartTick, started.StartTick + durTicks, started.Vel, ch == 9));
+                        }
+                    }
+                }
+            }
+
+            foreach (var ((ch, note), started) in activeStarts)
+            {
+                rawNotes.Add((note, started.StartTick, Math.Max(started.StartTick + 1, tick), started.Vel, ch == 9));
+            }
+
+            pos = endChunk;
+        }
+
+        tempoChanges.Sort((a, b) => a.Tick.CompareTo(b.Tick));
+
+        double TickToSeconds(long targetTick)
+        {
+            double sec = 0;
+            long prevTick = 0;
+            double uspq = 500_000.0;
+
+            foreach (var (tTick, tUspq) in tempoChanges)
+            {
+                if (tTick >= targetTick) break;
+                sec += (tTick - prevTick) * (uspq / 1_000_000.0) / ticksPerQuarter;
+                prevTick = tTick;
+                uspq = tUspq;
+            }
+            sec += Math.Max(0, targetTick - prevTick) * (uspq / 1_000_000.0) / ticksPerQuarter;
+            return sec;
+        }
+
+        // Full MIDI playback without 35-second truncation
+        var result = new List<MidiNoteEvent>(rawNotes.Count);
+        foreach (var (note, sTick, eTick, vel, isPerc) in rawNotes)
+        {
+            double startSec = Math.Max(0.0, TickToSeconds(sTick));
+            double endSec = Math.Max(startSec, TickToSeconds(eTick));
+            double durSec = isPerc
+                ? Math.Clamp(endSec - startSec, 0.03, 0.16)
+                : Math.Clamp(endSec - startSec, 0.04, 8.0);
+            result.Add(new MidiNoteEvent(note, startSec, durSec, vel, isPerc));
+        }
+
+        result.Sort((a, b) => a.StartSec.CompareTo(b.StartSec));
+        return result;
+    }
+
+    static double ProceduralMidiHz(int midiNote)
+    {
+        double hz = 440.0 * Math.Pow(2.0, (midiNote - 69) / 12.0);
+        double maxHz = Math.Min(1750.0, Rate * 0.24);
+        while (hz > maxHz) hz *= 0.5;
+        return Math.Clamp(hz, 85.0, maxHz);
+    }
+
+    static float[] ProceduralNote(MidiNoteEvent ev)
+    {
+        double f0 = ProceduralMidiHz(ev.MidiNote);
+        double dur = ev.DurationSec;
+        double gain = 0.65 * ev.Velocity;
+
+        return Voice(
+            dur,
+            t =>
+            {
+                double vib = dur > 0.22 && t > 0.14
+                    ? Math.Min(1.0, (t - 0.14) / 0.2) * 0.18 * Math.Sin(2.0 * Math.PI * 5.5 * t) / 12.0
+                    : 0.0;
+                double attackBend = 1.0 + 0.015 * Math.Exp(-t / 0.012);
+                return f0 * attackBend * Math.Pow(2.0, vib);
+            },
+            t =>
+            {
+                double atk = Math.Min(1.0, t / 0.012);
+                double rel = Math.Min(1.0, (dur - t) / 0.03);
+                return gain * atk * rel;
+            });
+    }
+
+    static float[] ProceduralPercussion(MidiNoteEvent ev)
+    {
+        double gain = 0.75 * ev.Velocity;
+        if (ev.MidiNote <= 38)
+        {
+            return Voice(
+                Math.Min(0.14, ev.DurationSec),
+                t => 62.0 + 210.0 * Math.Exp(-t / 0.022),
+                t => gain * Math.Exp(-t / 0.048) * Math.Min(1.0, t / 0.002));
+        }
+
+        if (ev.MidiNote is 42 or 44 or 46)
+        {
+            return Noise(
+                Math.Min(0.06, ev.DurationSec),
+                t => gain * 0.45 * Math.Exp(-t / 0.014),
+                highpass: true);
+        }
+
+        double len = Math.Min(0.14, ev.DurationSec);
+        var snareNoise = Noise(len, t => gain * 0.65 * Math.Exp(-t / 0.04), highpass: false);
+        var snareBody = Voice(len, t => 175.0 - 55.0 * (t / len), t => gain * 0.35 * Math.Exp(-t / 0.03));
+        var combined = new float[snareNoise.Length];
+        for (int i = 0; i < combined.Length; i++)
+            combined[i] = Math.Clamp(snareNoise[i] + (i < snareBody.Length ? snareBody[i] : 0f), -1f, 1f);
+        return combined;
+    }
+
+    static float[] RenderProceduralMidiPcm(List<MidiNoteEvent> events, out double totalSec, int maxVoices = 3)
+    {
+        maxVoices = Math.Clamp(maxVoices, 1, 4);
+        totalSec = events.Count == 0
+            ? 0.0
+            : events.Max(e => e.StartSec + (e.IsPercussion ? Math.Min(0.16, e.DurationSec) : e.DurationSec)) + 0.25;
+
+        int totalSamples = Math.Max(1, (int)(totalSec * Rate));
+        var mix = new float[totalSamples];
+
+        int activeCount = 0;
+        foreach (var ev in events)
+        {
+            float[] part = ev.IsPercussion ? ProceduralPercussion(ev) : ProceduralNote(ev);
+            double voiceScale = 0.78 / Math.Sqrt(Math.Max(1, Math.Min(maxVoices, ++activeCount)));
+            MixAt(mix, part, ev.StartSec, voiceScale);
+            if (activeCount > maxVoices) activeCount = maxVoices;
+        }
+
+        for (int i = 0; i < mix.Length; i++)
+            mix[i] = (float)Math.Tanh(mix[i] * 1.05);
+
+        return mix;
+    }
+
+    static void SayAnything(float[] introSpeech, string introCaption)
+    {
+        KeysEnabled = false;
+        Play(introSpeech, introCaption);
+        if (Quit || Stop)
+        {
+            KeysEnabled = true;
+            return;
+        }
+
         string[] tips = { "can you hear me?", "this is a buzzer", "nobody believes me", "hello from the motherboard" };
         for (int n = 0; n < 5 && !Quit; n++)
         {
@@ -491,11 +1126,11 @@ static class Program
    / | / // __ \    / ___/ / __ \ / ____//   |   / //_/ / ____// __ \
   /  |/ // / / /    \__ \ / /_/ // __/  / /| |  / ,<   / __/  / /_/ /
  / /|  // /_/ /    ___/ // ____// /___ / ___ | / /| | / /___ / _, _/
-/_/ |_| \____/    /____//_/    /_____//_/  |_|/_/ |_|/_____//_/ |_|
+/_/ |_/ \____/    /____//_/    /_____//_/  |_|/_/ |_|/_____//_/ |_|
 
       ____              _       ___           __
-     / __/__  _____    | |     / (_)___  ____/ /___ _      _______
-    / /_/ _ \/ ___/    | | /| / / / __ \/ __  / __ \ | /| / / ___/
+     / __/___  _____   | |     / (_)___  ____/ /___ _      _______
+    / /_/ _  \/ ___/   | | /| / / / __ \/ __  / __ \ | /| / / ___/
    / __/ /_/ / /       | |/ |/ / / / / / /_/ / /_/ / |/ |/ (__  )
   /_/  \____/_/        |__/|__/_/_/ /_/\\__,_/\____/|__/|__/____/
         ");
@@ -510,8 +1145,6 @@ static class Program
         try { Console.CursorVisible = visible; } catch { }
     }
 
-    /// Makes the buffer match the window size and keeps the viewport at (0, 0) so scrollbars don't linger
-    /// after maximizing and restoring.
     static void SyncBuffer(int w, int h)
     {
         if (!OperatingSystem.IsWindows() || Console.IsOutputRedirected) return;
@@ -541,14 +1174,9 @@ static class Program
                 Console.SetWindowPosition(0, 0);
             }
         }
-        catch
-        {
-            // Some terminal hosts (such as Windows Terminal) manage the scrollback buffer themselves.
-        }
+        catch { }
     }
 
-    /// Makes text safe to write to the console: no control characters (BEL, CR, ESC...) ever reach it,
-    /// and the ellipsis becomes three dots, which every code page can represent.
     static string Clean(string? text)
     {
         if (string.IsNullOrEmpty(text)) return "";
@@ -606,9 +1234,6 @@ static class Program
         }
     }
 
-    /// Full, flicker-tolerant redraw. Takes ONE size snapshot, waits for a drag to settle, clears with the right
-    /// colours, draws every layer from that snapshot, and only remembers the size if the whole frame succeeded
-    /// and the window did not change meanwhile. If anything fails, LastWin is reset so the timer retries.
     static void DrawDosChrome(bool force = false)
     {
         if (!UiActive) return;
@@ -621,7 +1246,6 @@ static class Program
 
         if (!force)
         {
-            // Debounce: don't redraw in the middle of a drag; try again on the next tick.
             Thread.Sleep(60);
             try { if (w != Console.WindowWidth || h != Console.WindowHeight) return; }
             catch { return; }
@@ -637,11 +1261,10 @@ static class Program
                 SetCursorVisible(false);
                 SyncBuffer(w, h);
 
-                // Wipe every stale cell with the right colours (new cells after growing, old frame after shrinking).
                 Console.BackgroundColor = ConsoleColor.DarkBlue;
                 Console.ForegroundColor = ConsoleColor.Gray;
                 Console.Clear();
-                VizShown = null;                       // the visual must be repainted completely
+                VizShown = null;
 
                 if (!L.TooSmall)
                 {
@@ -650,7 +1273,6 @@ static class Program
                     DrawPromptRow(L);
                 }
 
-                // Window changed while we were drawing? Then this frame is not trustworthy: retry next tick.
                 if (Console.WindowWidth == w && Console.WindowHeight == h)
                 {
                     LastWinW = w;
@@ -679,7 +1301,6 @@ static class Program
         int safeW = L.SafeW, innerW = L.InnerW;
         int frameTop = L.FrameTop, frameBottom = L.FrameBottom;
 
-        // Top DOS menu/title bar
         Console.SetCursorPosition(0, 0);
         Console.BackgroundColor = ConsoleColor.Gray;
         Console.ForegroundColor = ConsoleColor.Black;
@@ -688,9 +1309,8 @@ static class Program
         if (topLeft.Length + topRight.Length > safeW)
             Console.Write((topLeft + topRight)[..safeW]);
         else
-            Console.Write(topLeft + new string(' ', safeW - topLeft.Length - topRight.Length) + topRight);
+            Console.Write(topLeft + new string(' ', Math.Max(0, safeW - topLeft.Length - topRight.Length)) + topRight);
 
-        // Main 3D-framed DOS window
         Console.BackgroundColor = ConsoleColor.DarkBlue;
         Console.ForegroundColor = ConsoleColor.Cyan;
         Console.SetCursorPosition(0, frameTop);
@@ -716,7 +1336,6 @@ static class Program
         Console.BackgroundColor = ConsoleColor.Black;
         Console.Write("█");
 
-        // Bottom 3D drop shadow strip
         if (L.ShadowRow > frameBottom && L.ShadowRow < L.StatusRow)
         {
             Console.SetCursorPosition(1, L.ShadowRow);
@@ -725,18 +1344,19 @@ static class Program
             Console.Write(new string('▀', Math.Min(safeW - 1, innerW + 2)));
         }
 
-        // Bottom DOS status / function bar
         Console.SetCursorPosition(0, L.StatusRow);
         Console.BackgroundColor = ConsoleColor.Gray;
         Console.ForegroundColor = ConsoleColor.Black;
-        string status = " [SPACE] Skip Part   [TAB] Fill Try   [Q/ESC] Credits/Quit   [ENTER] Next ";
+        string status = CurrentScene == Scene.Midi
+            ? " [P] Play   [S] Stop   [SPACE] Skip Part   [Q/ESC] Credits/Quit   [ENTER] Next "
+            : " [SPACE] Skip Part   [TAB] Fill Try   [Q/ESC] Credits/Quit   [ENTER] Next ";
         Console.Write(status.Length <= safeW ? status.PadRight(safeW) : status[..safeW]);
 
         int row = frameTop + 1;
         int logoRows;
         if (L.HasViz)
         {
-            int avail = L.WinTop - 3;   // rows between the top of the frame and the separator above the visual
+            int avail = L.WinTop - 3;
             logoRows = avail >= LogoLines.Length ? LogoLines.Length : avail >= 5 ? 5 : 0;
         }
         else
@@ -758,7 +1378,6 @@ static class Program
             }
         }
 
-        // Separator inside window if enough vertical space exists
         int sepRow = L.HasViz ? L.WinTop - 1 : row;
         if ((L.HasViz || row < frameBottom - 2) && innerW >= 2)
         {
@@ -792,8 +1411,6 @@ static class Program
         }
     }
 
-    /// Updates the stage text. Cheap path only when the frame on screen matches the current window size;
-    /// otherwise the full redraw (which includes the stage) is used.
     static void RefreshDosStage(string? typedCaption = null, bool forceRedraw = false)
     {
         if (typedCaption != null) LastCaption = typedCaption;
@@ -801,7 +1418,6 @@ static class Program
 
         if (forceRedraw)
         {
-            // With the step window the part change is just state: the animation thread repaints the window.
             try
             {
                 int fw = Console.WindowWidth, fh = Console.WindowHeight;
@@ -819,12 +1435,12 @@ static class Program
             try
             {
                 int w = Console.WindowWidth, h = Console.WindowHeight;
-                if (w != LastWinW || h != LastWinH) return;   // chrome is stale; the timer will redraw it
+                if (w != LastWinW || h != LastWinH) return;
                 var L = new Layout(w, h);
                 if (L.TooSmall) return;
-                if (L.HasViz) return;                          // the step window shows the caption
+                if (L.HasViz) return;
                 DrawStage(L);
-                DrawPromptRow(L);                              // put the cursor back if the prompt is active
+                DrawPromptRow(L);
             }
             catch (Exception ex) when (ex is ArgumentOutOfRangeException || ex is IOException || ex is InvalidOperationException)
             {
@@ -836,11 +1452,10 @@ static class Program
 
     // ---------------------------------------------------------------- line editor (redraw-safe)
 
-    /// Draws the prompt + what the user has typed so far (or placeholder if empty), and leaves the cursor right after typed text.
     static void DrawPromptRow(Layout L)
     {
         if (!InputActive) return;
-        if (L.HasViz) { SetCursorVisible(false); return; }   // typed inside the step window instead
+        if (L.HasViz) { SetCursorVisible(false); return; }
 
         int maxW = Math.Max(1, L.InnerW - 3);
         string p = Clean(CurrentPrompt).TrimStart();
@@ -903,7 +1518,6 @@ static class Program
         }
     }
 
-    /// Reads a line with ReadKey instead of Console.ReadLine, so the text is ours to redraw after every resize.
     static string ReadInputLine(string prompt, string placeholder = "")
     {
         if (!UiActive)
@@ -1024,7 +1638,6 @@ static class Program
             return;
         }
 
-        // In UI mode the credits are part of the frame: a full redraw paints them with everything else.
         DrawDosChrome(force: true);
     }
 
@@ -1037,9 +1650,10 @@ static class Program
             3 => Scene.Talk,
             4 => Scene.Sweep,
             5 => Scene.Sing,
-            6 => Scene.Beat,
-            7 => Scene.Talk,
-            8 => Scene.Say,
+            6 => Scene.Midi,
+            7 => Scene.Beat,
+            8 => Scene.YourTurn,
+            9 => Scene.Say,
             _ => Scene.Talk
         };
         if (!UiActive)
@@ -1067,7 +1681,6 @@ static class Program
             {
                 try
                 {
-                    // Repairs the frame after any resize (and retries a frame that failed half way).
                     if (UiActive && (++tick % 3 == 0)) DrawDosChrome(force: false);
 
                     if (KeysEnabled && Console.KeyAvailable)
@@ -1086,8 +1699,6 @@ static class Program
     }
 
     // ---------------------------------------------------------------- live visuals
-    // Drawn by their own thread into an 8-row area of the DOS window, in the same colours as the rest of the UI.
-    // Everything is derived from what is actually playing: the PCM buffer and the time since it started.
 
     static void StartAnim()
     {
@@ -1111,13 +1722,13 @@ static class Program
             try
             {
                 int w = Console.WindowWidth, h = Console.WindowHeight;
-                if (w != LastWinW || h != LastWinH) return;     // frame is stale: the chrome redraw comes first
+                if (w != LastWinW || h != LastWinH) return;
                 var L = new Layout(w, h);
                 if (!L.HasViz) return;
 
                 BuildViz(L);
                 bool wrote = FlushViz(L);
-                if (wrote && InputActive) DrawPromptRow(L);     // the cursor belongs on the prompt row
+                if (wrote && InputActive) DrawPromptRow(L);
             }
             catch (Exception ex) when (ex is ArgumentOutOfRangeException || ex is IOException || ex is InvalidOperationException)
             {
@@ -1139,15 +1750,15 @@ static class Program
             case Scene.Heart: VizHeart(pos); break;
             case Scene.Sweep: VizSweep(t, pos); break;
             case Scene.Sing: VizSing(pos); break;
+            case Scene.Midi: VizMidi(pos); break;
             case Scene.Beat: VizBeat(pos); break;
+            case Scene.YourTurn: VizYourTurn(pos); break;
             case Scene.Say: VizTalk(pos, "SAY ANYTHING", "type a line below, then press return"); break;
             case Scene.Credits: VizCredits(pos); break;
             default: VizTalk(pos, "SPEAKING", ""); break;
         }
         DrawCaptionStrip(t);
     }
-
-    // ---- the 3D step window: bevelled edges (light top/left, dark bottom/right), title bar and a drop shadow
 
     static void WPut(int c, int r, char ch, ConsoleColor fg, ConsoleColor bg)
     {
@@ -1172,15 +1783,12 @@ static class Program
         WPut(0, 12, '╚', lo, face); WPut(ww - 1, 12, '╝', lo, face);
         for (int r = 1; r <= 11; r++) { WPut(0, r, '║', hi, face); WPut(ww - 1, r, '║', lo, face); }
 
-        // divider between the visual and the caption strip
         WPut(0, 9, '╟', hi, face); WPut(ww - 1, 9, '╢', lo, face);
         for (int c = 1; c <= ww - 2; c++) WPut(c, 9, '─', ConsoleColor.DarkCyan, VBg);
 
-        // drop shadow: two columns on the right, one row at the bottom
         for (int c = 2; c < ww + 2; c++) WPut(c, 13, ' ', ConsoleColor.Gray, ConsoleColor.Black);
         for (int r = 1; r <= 13; r++) { WPut(ww, r, ' ', ConsoleColor.Gray, ConsoleColor.Black); WPut(ww + 1, r, ' ', ConsoleColor.Gray, ConsoleColor.Black); }
 
-        // title bar: the step, and its note on the right
         string label = " " + Clean(CurrentPartLabel) + " ";
         WText(2, 0, "[■]", ConsoleColor.Black, face);
         WText(6, 0, label, ConsoleColor.Black, face);
@@ -1192,8 +1800,6 @@ static class Program
             WText(ww - 2 - n.Length, 0, n, ConsoleColor.DarkBlue, face);
         }
     }
-
-    // ---- caption strip: karaoke-style, letters light up as they are spoken
 
     static void SetCaption(string text, float[] speech, double start)
     {
@@ -1207,7 +1813,7 @@ static class Program
             double sum = 0;
             for (int i = a; i < z; i++) sum += speech[i] * speech[i];
             double rms = z > a ? Math.Sqrt(sum / (z - a)) : 0;
-            cum[b + 1] = cum[b] + Math.Max(0, rms - 0.03);       // silence adds nothing: the letters wait too
+            cum[b + 1] = cum[b] + Math.Max(0, rms - 0.03);
         }
 
         var w = new double[text.Length + 1];
@@ -1227,13 +1833,12 @@ static class Program
 
     static double PlayElapsed() => Playing ? (Stopwatch.GetTimestamp() - PlayT0) / (double)Stopwatch.Frequency : -1;
 
-    /// How many letters of the caption have been spoken by now.
     static int CaptionShown(double elapsed)
     {
         string? text = LastCaption;
         if (string.IsNullOrEmpty(text)) return 0;
         var cum = CapCum; var w = CapW;
-        if (!CapLive || cum == null || w == null) return text.Length;      // finished: show it all
+        if (!CapLive || cum == null || w == null) return text.Length;
         if (elapsed < 0) return 0;
 
         double p = elapsed - CapStart;
@@ -1278,10 +1883,27 @@ static class Program
         void Put(int x, int row, char ch, ConsoleColor fg, ConsoleColor bg = VBg) => WPut(2 + x, 10 + row, ch, fg, bg);
         void Line(int row, string text, ConsoleColor fg) { for (int i = 0; i < text.Length && i < width; i++) Put(i, row, text[i], fg); }
 
-        // Say anything: the line being typed lives in the window too.
         if (CurrentScene == Scene.Say && InputActive)
         {
             Line(0, "try [TAB to fill]: " + Clean(CurrentPlaceholder), ConsoleColor.Gray);
+            string txt = Clean(InputBuffer.ToString());
+            int room = Math.Max(1, width - 4);
+            if (txt.Length > room) txt = txt[^room..];
+            Line(1, "> " + txt, ConsoleColor.White);
+            if (txt.Length == 0 && !string.IsNullOrEmpty(CurrentPlaceholder))
+            {
+                string ph = Clean(CurrentPlaceholder);
+                if (ph.Length > room) ph = ph[..room];
+                for (int i = 0; i < ph.Length && 2 + i < width; i++)
+                    Put(2 + i, 1, ph[i], ConsoleColor.DarkGray);
+            }
+            Put(2 + txt.Length, 1, (int)(t * 2.5) % 2 == 0 ? '_' : ' ', ConsoleColor.Yellow);
+            return;
+        }
+
+        if (CurrentScene == Scene.Midi && InputActive)
+        {
+            Line(0, "type .mid path + ENTER (blank = skip):", ConsoleColor.Gray);
             string txt = Clean(InputBuffer.ToString());
             int room = Math.Max(1, width - 4);
             if (txt.Length > room) txt = txt[^room..];
@@ -1306,7 +1928,9 @@ static class Program
                 Scene.Heart => "no words yet, only a heartbeat",
                 Scene.Sweep => "a pure tone rising from 100 Hz to 3 kHz",
                 Scene.Sing => "one voice, one speaker, and a hook",
+                Scene.Midi => "waiting for a MIDI file path...",
                 Scene.Beat => "drums, bass and a rap, mixed into one PWM stream",
+                Scene.YourTurn => "hold A W S E D F T G Y H U J K to play poly · SPACE/ENTER next",
                 Scene.Credits => "",
                 _ => ""
             };
@@ -1335,7 +1959,6 @@ static class Program
         }
     }
 
-    /// Writes only the cells that changed since the last frame.
     static bool FlushViz(Layout L)
     {
         int cols = VizW + 6;
@@ -1436,7 +2059,6 @@ static class Program
         return c == 0 ? 0 : Math.Sqrt(sum / c);
     }
 
-    /// Rough pitch from zero crossings over the last 40 ms (good enough for a readout).
     static double CrossingPitch(float[] pcm, int end)
     {
         int n = (int)(Rate * 0.04), s = Math.Max(1, end - n), zc = 0;
@@ -1448,7 +2070,6 @@ static class Program
     static int AmpUnit(float v, int units) =>
         Math.Clamp((int)Math.Round((1 - (Math.Clamp(v, -1f, 1f) + 1) / 2) * (units - 1)), 0, units - 1);
 
-    /// Oscilloscope: the last 30 ms of the real PCM, one column per slice, half-block resolution.
     static void VScope(float[]? pcm, double pos, int y0, int rows, ConsoleColor color)
     {
         int units = rows * 2;
@@ -1478,7 +2099,6 @@ static class Program
         }
     }
 
-    /// Spectrum of the last 256 samples (Goertzel on log-spaced frequencies), with a falling peak.
     static void UpdateSpectrum(float[]? pcm, double pos)
     {
         const int N = 256;
@@ -1568,7 +2188,6 @@ static class Program
         string big = string.Join(' ', ((f > 0 ? (int)f : 100).ToString() + " Hz").ToCharArray());
         VCenter(0, big, ConsoleColor.Yellow);
 
-        // A live wave: more cycles as the pitch climbs.
         double cycles = 1 + 26 * Math.Log(Math.Max(100, f) / 100) / Math.Log(30);
         for (int x = 0; x < VizW; x++)
         {
@@ -1578,7 +2197,6 @@ static class Program
             VPut(x, 2 + row, '*', (x / 3 + (int)(t * 10)) % 6 < 3 ? ConsoleColor.Cyan : ConsoleColor.White);
         }
 
-        // Ruler, 100 Hz to 3 kHz (log), with a marker.
         for (int x = 2; x < VizW - 2; x++) VPut(x, 6, '-', ConsoleColor.DarkGray);
         foreach (var (mark, name) in new[] { (100.0, "100"), (250.0, "250"), (500.0, "500"), (1000.0, "1k"), (2000.0, "2k"), (3000.0, "3k") })
         {
@@ -1631,6 +2249,71 @@ static class Program
         VCenter(7, "an original hook · vibrato on the long notes", ConsoleColor.Gray);
     }
 
+    static void VizMidi(double pos)
+    {
+        bool isPlayingNow = pos >= 0;
+        string title = string.IsNullOrWhiteSpace(ActiveMidiTitle) ? "WAITING FOR PATH" : ActiveMidiTitle;
+        string playBtn = "[ P PLAY ]";
+        string stopBtn = "[ S STOP ]";
+        int btnSpan = playBtn.Length + 1 + stopBtn.Length;
+
+        int maxHeaderW = Math.Max(1, VizW - btnSpan - 2);
+        string header = $"» MIDI · {title}";
+        if (header.Length > maxHeaderW) header = header[..maxHeaderW];
+        VText(0, 0, header, isPlayingNow ? ConsoleColor.Yellow : ConsoleColor.Cyan);
+
+        int buttonsStart = Math.Max(header.Length + 1, VizW - btnSpan);
+        if (buttonsStart + btnSpan <= VizW)
+        {
+            VText(buttonsStart, 0, playBtn, isPlayingNow ? ConsoleColor.Black : ConsoleColor.Green, isPlayingNow ? ConsoleColor.Green : ConsoleColor.DarkGray);
+            VText(buttonsStart + playBtn.Length + 1, 0, stopBtn, !isPlayingNow ? ConsoleColor.White : ConsoleColor.Red, !isPlayingNow ? ConsoleColor.DarkGray : ConsoleColor.DarkRed);
+        }
+
+        const int rollRows = 5;
+        const double windowSec = 3.0;
+        int rollW = Math.Max(12, VizW - 6);
+
+        for (int r = 0; r < rollRows; r++)
+            for (int x = 0; x < rollW; x++)
+                VPut(x, 1 + r, '·', ConsoleColor.DarkGray);
+
+        List<MidiNoteEvent> snap;
+        lock (ActiveMidiNotes) snap = ActiveMidiNotes.ToList();
+
+        int activeCount = 0;
+        if (isPlayingNow && snap.Count > 0)
+        {
+            double winStart = pos - 0.5;
+            double winEnd = winStart + windowSec;
+
+            foreach (var ev in snap)
+            {
+                double evEnd = ev.StartSec + ev.DurationSec;
+                if (evEnd < winStart || ev.StartSec > winEnd) continue;
+
+                int row = ev.IsPercussion
+                    ? rollRows - 1
+                    : Math.Clamp(rollRows - 1 - ((ev.MidiNote - 48) * rollRows / 36), 0, rollRows - 1);
+                int xStart = Math.Clamp((int)((ev.StartSec - winStart) / windowSec * rollW), 0, rollW - 1);
+                int xEnd = Math.Clamp((int)((evEnd - winStart) / windowSec * rollW), xStart + 1, rollW);
+                bool sounding = pos >= ev.StartSec && pos <= evEnd;
+                if (sounding) activeCount++;
+
+                for (int x = xStart; x < xEnd; x++)
+                    VPut(x, 1 + row, sounding ? '█' : '─', ev.IsPercussion ? ConsoleColor.Yellow : (sounding ? ConsoleColor.White : ConsoleColor.Cyan));
+            }
+        }
+
+        string statusLine = InputActive
+            ? "type a .mid file path below + ENTER · leave blank + ENTER to skip"
+            : isPlayingNow
+                ? $"playing full procedural MIDI ({pos:0.0}/{Math.Max(0.1, PlayDur):0.0}s) · active: {activeCount} · [S] STOP"
+                : LoadedMidiEvents.Count > 0
+                    ? $"ready ({LoadedMidiDurationSec:0.0}s total) · [P] PLAY · [S] STOP · [ENTER] next"
+                    : "waiting for a MIDI file path...";
+        VCenter(7, statusLine, ConsoleColor.Gray);
+    }
+
     static void VizBeat(double pos)
     {
         double s16 = 15.0 / GrooveBpm;
@@ -1669,7 +2352,6 @@ static class Program
             }
         }
 
-        // Step sequencer: the playhead moves through the 16 steps of each lane.
         int stepW = Math.Clamp((VizW - 8) / 16, 3, 5);
         for (int lane = 0; lane < 3; lane++)
         {
@@ -1691,6 +2373,78 @@ static class Program
         int bar = step >= 0 ? Math.Min(GrooveBars - 1, step / 16) : 0;
         string info = $"{GrooveBpm:0} bpm · bar {bar + 1}/{GrooveBars}" + (step >= 0 && bar >= GrooveRapBar ? " · RAP" : "") + " · kick, snare, hats and bass from one speaker";
         VCenter(7, info, ConsoleColor.Gray);
+    }
+
+    static void VizYourTurn(double pos)
+    {
+        bool[] heldSnapshot = new bool[SynthKeys.Length];
+        string chordLabel;
+        lock (SynthLock)
+        {
+            Array.Copy(HeldSynthKeys, heldSnapshot, SynthKeys.Length);
+            chordLabel = ActiveSynthChord;
+        }
+
+        bool anyHeld = pos >= 0 && !string.IsNullOrEmpty(chordLabel);
+        string header = anyHeld
+            ? $"» POLY SYNTH · {chordLabel}"
+            : "» POLY SYNTH · [A W S E D F T G Y H U J K]";
+        VText(0, 0, header.Length > VizW ? header[..VizW] : header, anyHeld ? ConsoleColor.Yellow : ConsoleColor.Cyan);
+
+        string hint = "[SPACE/ENTER] next";
+        if (VizW > header.Length + hint.Length + 2)
+            VText(VizW - hint.Length, 0, hint, ConsoleColor.Gray);
+
+        var whiteDefs = SynthKeys.Where(k => !k.IsSharp).ToArray();
+        int keyW = Math.Max(3, Math.Min(7, VizW / Math.Max(1, whiteDefs.Length)));
+        int totalW = whiteDefs.Length * keyW;
+        int x0 = Math.Max(0, (VizW - totalW) / 2);
+
+        for (int i = 0; i < whiteDefs.Length; i++)
+        {
+            var wd = whiteDefs[i];
+            int fullIdx = Array.FindIndex(SynthKeys, k => k.Key == wd.Key);
+            bool hot = pos >= 0 && fullIdx >= 0 && heldSnapshot[fullIdx];
+            int kx = x0 + i * keyW;
+
+            var bg = hot ? ConsoleColor.Cyan : ConsoleColor.Gray;
+            var fg = ConsoleColor.Black;
+
+            for (int r = 2; r <= 5; r++)
+                for (int dx = 0; dx < keyW && kx + dx < VizW; dx++)
+                {
+                    char ch = (r == 5 && dx == 0) ? '└'
+                            : (r == 5 && dx == keyW - 1) ? '┘'
+                            : (r == 5) ? '─'
+                            : (dx == 0) ? '│'
+                            : (dx == keyW - 1) ? '│'
+                            : ' ';
+                    VPut(kx + dx, r, ch, fg, bg);
+                }
+
+            string kLbl = wd.CharKey.ToString();
+            string nLbl = wd.Note;
+            if (kx + keyW / 2 < VizW) VPut(kx + keyW / 2, 3, kLbl[0], fg, bg);
+            for (int c = 0; c < nLbl.Length && kx + 1 + c < VizW; c++)
+                VPut(kx + 1 + c, 4, nLbl[c], hot ? ConsoleColor.Black : ConsoleColor.DarkBlue, bg);
+        }
+
+        int[] sharpAfterWhite = { 0, 1, 3, 4, 5 };
+        var sharpDefs = SynthKeys.Where(k => k.IsSharp).ToArray();
+        for (int s = 0; s < sharpDefs.Length && s < sharpAfterWhite.Length; s++)
+        {
+            var sd = sharpDefs[s];
+            int fullIdx = Array.FindIndex(SynthKeys, k => k.Key == sd.Key);
+            bool hot = pos >= 0 && fullIdx >= 0 && heldSnapshot[fullIdx];
+            int anchorX = x0 + (sharpAfterWhite[s] + 1) * keyW - 1;
+            int sw = Math.Max(2, Math.Min(3, keyW - 1));
+            for (int dx = 0; dx < sw && anchorX + dx < VizW; dx++)
+            {
+                VPut(anchorX + dx, 1, dx == 0 ? sd.CharKey : ' ', hot ? ConsoleColor.Black : ConsoleColor.Yellow, hot ? ConsoleColor.Cyan : ConsoleColor.DarkGray);
+            }
+        }
+
+        VCenter(7, "hold keys until release · stops if window loses focus", ConsoleColor.Gray);
     }
 
     static void VizTalk(double pos, string title, string idleHint)
@@ -1757,9 +2511,6 @@ static class Program
 
     // ---------------------------------------------------------------- playback
 
-    /// Plays PCM on the speaker. The caption is revealed from the playback position and the speech's own loudness,
-    /// so the letters follow what is actually being said. `speech`/`speechStart` say where the spoken line sits
-    /// inside a mix (the rap starts one bar into the groove).
     static void Play(float[] pcm, string? caption = null, float[]? speech = null, double speechStart = 0)
     {
         if (Quit || pcm.Length == 0) return;
@@ -1776,7 +2527,6 @@ static class Program
 
         if (!string.IsNullOrEmpty(caption) && !UiActive)
         {
-            // Plain console: same sync, printed as it is spoken.
             Console.Write("   “");
             int shown = 0;
             while (!task.IsCompleted)
@@ -1794,8 +2544,6 @@ static class Program
         finally { Playing = false; CapLive = false; }
     }
 
-    /// The player can't be faster than its IOCTL round trips. Measure how long a known-length buffer really takes
-    /// and shorten the PWM period by the overhead, so pitch and tempo come out about right.
     static void Calibrate()
     {
         const int n = 2000;
@@ -1837,13 +2585,11 @@ static class Program
         var x = new float[n];
         for (int i = 0; i < n; i++) x[i] = BitConverter.ToInt16(raw, i * 2) / 32768f;
 
-        // Pre-emphasis: a 1-bit speaker has almost no high end, and consonants live there.
         float prev = 0;
         for (int i = 0; i < n; i++) { float cur = x[i]; x[i] = cur - 0.6f * prev; prev = cur; }
 
         Normalize(x);
 
-        // Trim leading/trailing silence.
         int a = 0, z = n - 1;
         while (a < n && Math.Abs(x[a]) < 0.02f) a++;
         while (z > a && Math.Abs(x[z]) < 0.02f) z--;
@@ -1851,7 +2597,6 @@ static class Program
         var y = new float[z - a + 1];
         Array.Copy(x, a, y, 0, y.Length);
 
-        // Compand: lifts quiet detail, which a PWM duty cycle would otherwise lose.
         for (int i = 0; i < y.Length; i++) y[i] = MathF.Sign(y[i]) * MathF.Pow(Math.Abs(y[i]), 0.7f);
         return y;
     }
@@ -1875,8 +2620,6 @@ static class Program
         foreach (var p in parts) { Array.Copy(p, 0, o, k, p.Length); k += p.Length; }
         return o;
     }
-
-    static float[] Gain(float[] x, double g) { var o = new float[x.Length]; for (int i = 0; i < x.Length; i++) o[i] = (float)(x[i] * g); return o; }
 
     static float[] Voice(double seconds, Func<double, double> hz, Func<double, double> amp)
     {
@@ -1914,7 +2657,6 @@ static class Program
 
     static float[] Melody()
     {
-        // One octave lower than the Windows/8kHz tuning: at 8 kHz, a 2 kHz sine is only 4 samples per cycle.
         double beat = 60.0 / 112;
         (string, double)[] m =
         {
@@ -1930,7 +2672,7 @@ static class Program
         {
             double f0 = Hz(m[i].Item1, -1), len = m[i].Item2 * beat;
             double sounding = phraseEnds.Contains(i) ? len * 0.86 : len;
-            MelodyNotes.Add((m[i].Item1, at, len, sounding));   // for the piano roll
+            MelodyNotes.Add((m[i].Item1, at, len, sounding));
             at += len;
             bool last = i == m.Length - 1;
             var note = Voice(sounding,
@@ -1964,7 +2706,6 @@ static class Program
             if (s + i >= 0) dst[s + i] += (float)(src[i] * gain);
     }
 
-    /// Drums + bass, with a rapped line entering at `rapBar` (the music ducks under the voice).
     static float[] Groove(int bars, int rapBar, float[] rap)
     {
         const double bpm = 92;
@@ -1989,18 +2730,16 @@ static class Program
             if (h != '.') MixAt(music, hat, t, h == 'X' ? 0.25 : 0.15);
             if (bassRhythm[i % 16] != '.')
             {
-                double f = bassHz[(i / 16) % bassHz.Length] * 2;   // up an octave: small speakers can't do 50 Hz
+                double f = bassHz[(i / 16) % bassHz.Length] * 2;
                 MixAt(music, Voice(s16 * 3, _ => f, t2 => 0.5 * Math.Min(1, t2 / 0.01) * (0.25 + 0.75 * Math.Exp(-t2 * 7))), t, 1.0);
             }
         }
 
-        // Duck the music while the voice is talking.
         double rapStart = rapBar * barLen;
         int a = (int)(rapStart * Rate);
         for (int i = a; i < Math.Min(total, a + rap.Length); i++) music[i] *= 0.4f;
         MixAt(music, rap, rapStart, 1.0);
 
-        // Soft clip so the sum stays inside the PWM range.
         for (int i = 0; i < music.Length; i++) music[i] = (float)Math.Tanh(music[i] * 1.2);
         return music;
     }
@@ -2017,16 +2756,13 @@ static class Program
         return Concat(parts.ToArray());
     }
 
-
     static string GetVersion()
     {
         var asm = Assembly.GetExecutingAssembly();
         var infoVersion = asm.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
 
-        // 1. Remove the '+' Git commit hash if present
         var cleanVersion = infoVersion?.Split('+')[0] ?? asm.GetName().Version?.ToString();
 
-        // 2. Parse as Version to check the Revision number
         if (Version.TryParse(cleanVersion, out var v))
         {
             return v.Revision > 0
@@ -2034,7 +2770,6 @@ static class Program
                 : $"v{v.Major}.{v.Minor}.{v.Build}";
         }
 
-        // Fallback if version includes pre-release tags (e.g., "1.0.0-beta") or is invalid
         return "v" + (cleanVersion ?? "?.?.?");
     }
 
@@ -2054,12 +2789,10 @@ static class Program
 
     static int LastForbiddenWordReply = -1;
 
-    // Filter before both speech synthesis and caption/output generation.
     static string FilterUserSpeech(string text)
     {
         if (!DoesStringContainForbiddenWords(text)) return text;
 
-        // Avoid repeating the previous response on consecutive detections.
         int index = Random.Shared.Next(ForbiddenWordReplies.Length -
             (LastForbiddenWordReply >= 0 ? 1 : 0));
         if (LastForbiddenWordReply >= 0 && index >= LastForbiddenWordReply)
