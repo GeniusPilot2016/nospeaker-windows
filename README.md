@@ -30,7 +30,7 @@
 
 ## Download
 
-The latest release is **[NO SPEAKER for Windows 1.1.0](https://github.com/GeniusPilot2016/nospeaker-windows/releases/tag/1.1.0)**. Download the [Windows x64 ZIP](https://github.com/GeniusPilot2016/nospeaker-windows/releases/download/1.1.0/nospeaker-windows-1.1.0-x64.zip), or browse [all releases](https://github.com/GeniusPilot2016/nospeaker-windows/releases).
+The latest release is **[NO SPEAKER for Windows 1.2.0](https://github.com/GeniusPilot2016/nospeaker-windows/releases/tag/1.2.0)**. Download the [Windows x64 ZIP](https://github.com/GeniusPilot2016/nospeaker-windows/releases/download/1.2.0/nospeaker-windows-1.2.0-x64.zip), or browse [all releases](https://github.com/GeniusPilot2016/nospeaker-windows/releases).
 
 ### Before you run it
 
