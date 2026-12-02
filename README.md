@@ -5,8 +5,8 @@
   / /|  // /_/ /    ___/ // ____// /___ / ___ | / /| | / /___ / _, _/  
  /_/ |_/ \____/    /____//_/    /_____//_/  |_|/_/ |_|/_____//_/ |_|     
      ____              _       ___           __                      
-    / __/__  _____    | |     / (_)___  ____/ /___ _      _______     
-   / /_/ _ \/ ___/    | | /| / / / __ \/ __  / __ \ | /| / / ___/  
+    / __/___  _____   | |     / (_)___  ____/ /___ _      _______     
+   / /_/ _  \/ ___/   | | /| / / / __ \/ __  / __ \ | /| / / ___/  
   / __/ /_/ / /       | |/ |/ / / / / / /_/ / /_/ / |/ |/ (__  )  
  /_/  \____/_/        |__/|__/_/_/ /_/\__,_/\____/|__/|__/____/  
                                                                   
@@ -30,7 +30,7 @@
 
 ## Download
 
-The latest release is **[NO SPEAKER for Windows 1.1.0](https://github.com/GeniusPilot2016/nospeaker-windows/releases/tag/1.1.0)**. Download the [Windows x64 ZIP](https://github.com/GeniusPilot2016/nospeaker-windows/releases/download/1.1.0/nospeaker-windows-1.1.0-x64.zip), or browse [all releases](https://github.com/GeniusPilot2016/nospeaker-windows/releases).
+The latest release is **[NO SPEAKER for Windows 1.2.0](https://github.com/GeniusPilot2016/nospeaker-windows/releases/tag/1.2.0)**. Download the [Windows x64 ZIP](https://github.com/GeniusPilot2016/nospeaker-windows/releases/download/1.2.0/nospeaker-windows-1.2.0-x64.zip), or browse [all releases](https://github.com/GeniusPilot2016/nospeaker-windows/releases).
 
 ### Before you run it
 
