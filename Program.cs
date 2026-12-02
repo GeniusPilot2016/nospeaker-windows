@@ -30,6 +30,8 @@
 //   nospeaker "any words"      say something
 //   nospeaker --sweep          a rising tone
 //   --midi <file.mid>          play a Standard MIDI File (.mid)
+//   --voices <1-6>             max simultaneous MIDI notes (default 3)
+//   --nodrums                  leave MIDI drums out
 //   --voice <name>             any installed voice
 //   --rate <hz>                PCM sample rate (default 8000, 6000-11025 sensible)
 //   --nocal                    skip timing calibration
@@ -38,6 +40,7 @@
 using nospeaker_windows;
 using System.Diagnostics;
 using System.Reflection;
+using System.Runtime;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Speech.AudioFormat;
@@ -61,6 +64,8 @@ static class Program
     static int PlayRate = 8000;        // rate handed to the PWM player (calibrated)
     static string? VoiceName;
     static string? MidiPath;
+    static int MidiVoices = 3;         // max simultaneous melodic MIDI notes
+    static bool MidiDrums = true;
     static volatile bool Quit;
     static volatile bool Stop;         // stops the key/redraw thread (separate from Quit, which only skips parts)
     static volatile bool KeysEnabled = true;
@@ -109,7 +114,7 @@ static class Program
 
     // MIDI playback state & visualization events
     record struct MidiNoteEvent(int MidiNote, double StartSec, double DurationSec, float Velocity, bool IsPercussion = false);
-    static readonly List<MidiNoteEvent> ActiveMidiNotes = new();
+    static volatile MidiNoteEvent[] MidiView = Array.Empty<MidiNoteEvent>();   // sorted by start, read by the animation thread without copying
     static volatile string ActiveMidiTitle = "";
     static string? LoadedMidiPath;
     static List<MidiNoteEvent> LoadedMidiEvents = new();
@@ -200,10 +205,13 @@ static class Program
         bool sweepOnly = Flag(args, "--sweep");
         bool noCal = Flag(args, "--nocal");
         bool plain = Flag(args, "--plain");
+        MidiDrums = !Flag(args, "--nodrums");
         VoiceName = Option(args, "--voice");
         MidiPath = Option(args, "--midi");
         var rateText = Option(args, "--rate");
         if (rateText != null && int.TryParse(rateText, out var r)) Rate = Math.Clamp(r, 4000, 16000);
+        var voicesText = Option(args, "--voices");
+        if (voicesText != null && int.TryParse(voicesText, out var vc)) MidiVoices = Math.Clamp(vc, 1, 6);
         PlayRate = Rate;
 
         var unknown = args.FirstOrDefault(a => a.StartsWith('-'));
@@ -236,6 +244,11 @@ static class Program
             Console.Error.WriteLine("  " + ex.Message + "\n");
             return 1;
         }
+
+        // The PWM loop is timing-critical: any garbage-collection pause or CPU contention is heard as
+        // crackle/chaos. Keep the GC from doing blocking collections and give the process priority.
+        try { GCSettings.LatencyMode = GCLatencyMode.SustainedLowLatency; } catch { }
+        try { Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.High; } catch { }
 
         try
         {
@@ -435,6 +448,8 @@ static class Program
           nospeaker "any words"        just say something
           nospeaker --sweep            a rising tone
           --midi <file.mid>            play a full Standard MIDI File (.mid) procedurally
+          --voices <1-6>               max simultaneous MIDI notes, default 3
+          --nodrums                    leave MIDI drums out
           --voice <name>               an installed Windows voice
           --rate <hz>                  PCM sample rate, default 8000
           --nocal                      skip timing calibration
@@ -644,7 +659,15 @@ static class Program
             return false;
         }
 
-        var events = ParseStandardMidiFile(cleanPath, out var trackName);
+        List<MidiNoteEvent> events;
+        string? trackName;
+        try { events = ParseStandardMidiFile(cleanPath, out trackName); }
+        catch (Exception ex)
+        {
+            error = $"Can't read MIDI file: {ex.Message}";
+            return false;
+        }
+
         if (events.Count == 0)
         {
             error = $"No MIDI events found in: {cleanPath}";
@@ -659,11 +682,7 @@ static class Program
         LoadedMidiDurationSec = events.Max(e => e.StartSec + (e.IsPercussion ? Math.Min(0.16, e.DurationSec) : e.DurationSec)) + 0.25;
 
         ActiveMidiTitle = LoadedMidiTitle;
-        lock (ActiveMidiNotes)
-        {
-            ActiveMidiNotes.Clear();
-            ActiveMidiNotes.AddRange(events);
-        }
+        MidiView = events.ToArray();   // already sorted by StartSec; the animation thread only reads it
         return true;
     }
 
@@ -675,7 +694,7 @@ static class Program
             return;
         }
 
-        var pcm = RenderProceduralMidiPcm(LoadedMidiEvents, out var dur, maxVoices: 3);
+        var pcm = RenderProceduralMidiPcm(LoadedMidiEvents, out var dur, MidiVoices);
         LoadedMidiDurationSec = dur;
         Console.WriteLine($"playing full procedural MIDI: {LoadedMidiTitle} ({LoadedMidiEvents.Count} events, {dur:0.0}s)...");
         Play(pcm, LoadedMidiTitle);
@@ -734,7 +753,7 @@ static class Program
             return;
         }
 
-        var fullPcm = RenderProceduralMidiPcm(LoadedMidiEvents, out var fullDur, maxVoices: 3);
+        var fullPcm = RenderProceduralMidiPcm(LoadedMidiEvents, out var fullDur, MidiVoices);
         LoadedMidiDurationSec = fullDur;
         CurrentPartNote = $"♪ {LoadedMidiTitle} · [P] PLAY  [S] STOP";
         LastCaption = $"Loaded {LoadedMidiTitle} ({fullDur:0.0}s). Press P to Play, S to Stop, or ENTER for next part.";
@@ -904,12 +923,15 @@ static class Program
                 byte status = data[pos];
                 if (status < 0x80)
                 {
+                    // running status: reuse the previous channel status; without one the track is corrupt
+                    if (runningStatus == 0) break;
                     status = runningStatus;
                 }
                 else
                 {
                     pos++;
-                    if (status < 0xF0) runningStatus = status;
+                    // channel messages set running status; meta/sysex/system messages cancel it
+                    runningStatus = status < 0xF0 ? status : (byte)0;
                 }
 
                 if (status == 0xFF)
@@ -917,7 +939,7 @@ static class Program
                     if (pos >= endChunk) break;
                     byte metaType = data[pos++];
                     uint metaLen = ReadVarLen(ref pos);
-                    int metaEnd = Math.Min(endChunk, pos + (int)metaLen);
+                    int metaEnd = (int)Math.Min((long)endChunk, (long)pos + metaLen);
 
                     if (metaType == 0x51 && metaLen >= 3 && pos + 3 <= metaEnd)
                     {
@@ -934,7 +956,14 @@ static class Program
                 else if (status == 0xF0 || status == 0xF7)
                 {
                     uint sysexLen = ReadVarLen(ref pos);
-                    pos = Math.Min(endChunk, pos + (int)sysexLen);
+                    pos = (int)Math.Min((long)endChunk, (long)pos + sysexLen);
+                }
+                else if (status >= 0xF0)
+                {
+                    // other system messages (not expected in files): skip their data bytes
+                    if (status == 0xF2) pos += 2;
+                    else if (status == 0xF1 || status == 0xF3) pos += 1;
+                    pos = Math.Min(pos, endChunk);
                 }
                 else
                 {
@@ -945,6 +974,9 @@ static class Program
 
                     if (evType == 0x90 && d2 > 0)
                     {
+                        // same note struck again before its note-off: close the earlier one instead of losing it
+                        if (activeStarts.TryGetValue((ch, d1), out var prev))
+                            rawNotes.Add((d1, prev.StartTick, Math.Max(prev.StartTick + 1, tick), prev.Vel, ch == 9));
                         activeStarts[(ch, d1)] = (tick, Math.Clamp(d2 / 127f, 0.2f, 1.0f));
                     }
                     else if (evType == 0x80 || (evType == 0x90 && d2 == 0))
@@ -967,7 +999,10 @@ static class Program
             pos = endChunk;
         }
 
-        tempoChanges.Sort((a, b) => a.Tick.CompareTo(b.Tick));
+        // stable sort: a real tempo at tick 0 must come after the default one so it wins
+        var sortedTempos = tempoChanges.OrderBy(t => t.Tick).ToList();
+        tempoChanges.Clear();
+        tempoChanges.AddRange(sortedTempos);
 
         double TickToSeconds(long targetTick)
         {
@@ -998,23 +1033,28 @@ static class Program
             result.Add(new MidiNoteEvent(note, startSec, durSec, vel, isPerc));
         }
 
-        result.Sort((a, b) => a.StartSec.CompareTo(b.StartSec));
-        return result;
+        // stable sort by start time
+        return result.OrderBy(e => e.StartSec).ToList();
     }
 
+    // ---- MIDI synthesis tuned for a 1-bit PC speaker driven by software PWM
+
+    // Fold every note into a range the speaker + PWM carrier can reproduce cleanly.
     static double ProceduralMidiHz(int midiNote)
     {
         double hz = 440.0 * Math.Pow(2.0, (midiNote - 69) / 12.0);
-        double maxHz = Math.Min(1750.0, Rate * 0.24);
+        double maxHz = Math.Min(1400.0, Rate * 0.18);   // stay far below the PWM carrier (images land at Rate - f)
+        const double minHz = 110.0;                      // tiny speaker can't make anything lower audible
         while (hz > maxHz) hz *= 0.5;
-        return Math.Clamp(hz, 85.0, maxHz);
+        while (hz < minHz) hz *= 2.0;
+        return hz;
     }
 
     static float[] ProceduralNote(MidiNoteEvent ev)
     {
         double f0 = ProceduralMidiHz(ev.MidiNote);
         double dur = ev.DurationSec;
-        double gain = 0.65 * ev.Velocity;
+        double gain = 0.55 + 0.45 * ev.Velocity;   // keep quiet notes well above the PWM noise floor
 
         return Voice(
             dur,
@@ -1029,60 +1069,124 @@ static class Program
             t =>
             {
                 double atk = Math.Min(1.0, t / 0.012);
-                double rel = Math.Min(1.0, (dur - t) / 0.03);
+                double rel = Math.Clamp((dur - t) / 0.03, 0.0, 1.0);
                 return gain * atk * rel;
             });
     }
 
+    // General MIDI drum map. Only kick/snare/hat were handled before; everything else (crashes, rides, toms,
+    // cowbells...) became a full-volume snare burst, which is what turned drum-heavy files into noise.
     static float[] ProceduralPercussion(MidiNoteEvent ev)
     {
-        double gain = 0.75 * ev.Velocity;
-        if (ev.MidiNote <= 38)
+        double g = 0.55 + 0.45 * ev.Velocity;
+        int n = ev.MidiNote;
+
+        if (n == 35 || n == 36)   // kick
+            return Voice(0.12, t => 70.0 + 240.0 * Math.Exp(-t / 0.022), t => g * Math.Exp(-t / 0.045) * Math.Min(1.0, t / 0.002));
+
+        if (n is 41 or 43 or 45 or 47 or 48 or 50)   // toms: pitched thumps
         {
-            return Voice(
-                Math.Min(0.14, ev.DurationSec),
-                t => 62.0 + 210.0 * Math.Exp(-t / 0.022),
-                t => gain * Math.Exp(-t / 0.048) * Math.Min(1.0, t / 0.002));
+            double f0 = 110.0 + (n - 41) * 16.0;
+            return Voice(0.13, t => f0 * (1.0 + 0.7 * Math.Exp(-t / 0.03)), t => g * Math.Exp(-t / 0.055) * Math.Min(1.0, t / 0.002));
         }
 
-        if (ev.MidiNote is 42 or 44 or 46)
+        if (n is 37 or 38 or 39 or 40)   // snare, rim, clap
         {
-            return Noise(
-                Math.Min(0.06, ev.DurationSec),
-                t => gain * 0.45 * Math.Exp(-t / 0.014),
-                highpass: true);
+            const double len = 0.12;
+            var noise = Noise(len, t => g * 0.55 * Math.Exp(-t / 0.035), false);
+            var body = Voice(len, t => 190.0 - 70.0 * (t / len), t => g * 0.45 * Math.Exp(-t / 0.03));
+            var o = new float[noise.Length];
+            for (int i = 0; i < o.Length; i++)
+                o[i] = Math.Clamp(noise[i] + (i < body.Length ? body[i] : 0f), -1f, 1f);
+            return o;
         }
 
-        double len = Math.Min(0.14, ev.DurationSec);
-        var snareNoise = Noise(len, t => gain * 0.65 * Math.Exp(-t / 0.04), highpass: false);
-        var snareBody = Voice(len, t => 175.0 - 55.0 * (t / len), t => gain * 0.35 * Math.Exp(-t / 0.03));
-        var combined = new float[snareNoise.Length];
-        for (int i = 0; i < combined.Length; i++)
-            combined[i] = Math.Clamp(snareNoise[i] + (i < snareBody.Length ? snareBody[i] : 0f), -1f, 1f);
-        return combined;
+        if (n is 42 or 44)   // closed / pedal hat: very short tick
+            return Noise(0.03, t => g * 0.35 * Math.Exp(-t / 0.01), true);
+
+        // open hat, crash, ride, percussion: short and quiet so it never swamps the melody
+        return Noise(0.06, t => g * 0.28 * Math.Exp(-t / 0.022), true);
+    }
+
+    // Keeps at most maxVoices melodic notes sounding at once (highest notes win), cutting the lowest cleanly.
+    static List<MidiNoteEvent> LimitPolyphony(List<MidiNoteEvent> events, int maxVoices)
+    {
+        var result = new List<MidiNoteEvent>();
+        var active = new List<int>(); // indexes into result
+
+        foreach (var ev in events.Where(e => !e.IsPercussion)
+                                 .OrderBy(e => e.StartSec)
+                                 .ThenByDescending(e => e.MidiNote))
+        {
+            active.RemoveAll(i => result[i].StartSec + result[i].DurationSec <= ev.StartSec + 1e-4);
+
+            int same = active.FindIndex(i => result[i].MidiNote == ev.MidiNote);
+            if (same >= 0)
+            {
+                int i = active[same];
+                result[i] = result[i] with { DurationSec = Math.Max(0.0, ev.StartSec - result[i].StartSec) };
+                active.RemoveAt(same);
+            }
+
+            if (active.Count >= maxVoices)
+            {
+                int lowest = active.OrderBy(i => result[i].MidiNote).First();
+                if (result[lowest].MidiNote >= ev.MidiNote) continue;
+                result[lowest] = result[lowest] with { DurationSec = Math.Max(0.0, ev.StartSec - result[lowest].StartSec) };
+                active.Remove(lowest);
+            }
+
+            result.Add(ev);
+            active.Add(result.Count - 1);
+        }
+
+        result.RemoveAll(e => e.DurationSec < 0.03);
+        return result;
+    }
+
+    // Drops drum hits that would only add dense noise (16th-note hat/cymbal floods).
+    static List<MidiNoteEvent> ThinDrums(IEnumerable<MidiNoteEvent> drums)
+    {
+        var o = new List<MidiNoteEvent>();
+        double lastNoise = -1, lastAny = -1;
+        foreach (var d in drums.OrderBy(e => e.StartSec))
+        {
+            bool tonal = d.MidiNote is 35 or 36 or 37 or 38 or 39 or 40 or 41 or 43 or 45 or 47 or 48 or 50;
+            if (d.StartSec - lastAny < 0.02) continue;
+            if (!tonal && d.StartSec - lastNoise < 0.09) continue;
+            o.Add(d);
+            lastAny = d.StartSec;
+            if (!tonal) lastNoise = d.StartSec;
+        }
+        return o;
     }
 
     static float[] RenderProceduralMidiPcm(List<MidiNoteEvent> events, out double totalSec, int maxVoices = 3)
     {
-        maxVoices = Math.Clamp(maxVoices, 1, 4);
-        totalSec = events.Count == 0
+        maxVoices = Math.Clamp(maxVoices, 1, 6);
+
+        var melodic = LimitPolyphony(events, maxVoices);
+        var drums = MidiDrums ? ThinDrums(events.Where(e => e.IsPercussion)) : new List<MidiNoteEvent>();
+
+        totalSec = melodic.Count + drums.Count == 0
             ? 0.0
-            : events.Max(e => e.StartSec + (e.IsPercussion ? Math.Min(0.16, e.DurationSec) : e.DurationSec)) + 0.25;
+            : Math.Max(
+                melodic.Count > 0 ? melodic.Max(e => e.StartSec + e.DurationSec) : 0.0,
+                drums.Count > 0 ? drums.Max(e => e.StartSec + Math.Min(0.16, e.DurationSec)) : 0.0) + 0.25;
 
         int totalSamples = Math.Max(1, (int)(totalSec * Rate));
         var mix = new float[totalSamples];
 
-        int activeCount = 0;
-        foreach (var ev in events)
-        {
-            float[] part = ev.IsPercussion ? ProceduralPercussion(ev) : ProceduralNote(ev);
-            double voiceScale = 0.78 / Math.Sqrt(Math.Max(1, Math.Min(maxVoices, ++activeCount)));
-            MixAt(mix, part, ev.StartSec, voiceScale);
-            if (activeCount > maxVoices) activeCount = maxVoices;
-        }
+        double noteScale = 0.9 / Math.Sqrt(maxVoices);
+        foreach (var ev in melodic) MixAt(mix, ProceduralNote(ev), ev.StartSec, noteScale);
+        foreach (var ev in drums) MixAt(mix, ProceduralPercussion(ev), ev.StartSec, 0.55);
 
+        // The speech and demo tones reach the speaker at (nearly) full scale; a quiet mix drowns in PWM
+        // timing noise. Soft-limit, normalise to full scale, then compress like the speech path does.
+        for (int i = 0; i < mix.Length; i++) mix[i] = (float)Math.Tanh(mix[i] * 1.3);
+        Normalize(mix, 0.97f);
         for (int i = 0; i < mix.Length; i++)
-            mix[i] = (float)Math.Tanh(mix[i] * 1.05);
+            mix[i] = MathF.Sign(mix[i]) * MathF.Pow(Math.Abs(mix[i]), 0.8f);
 
         return mix;
     }
@@ -1694,7 +1798,7 @@ static class Program
                 Thread.Sleep(50);
             }
         })
-        { IsBackground = true };
+        { IsBackground = true, Priority = ThreadPriority.BelowNormal };
         t.Start();
     }
 
@@ -1707,10 +1811,11 @@ static class Program
             while (!Stop)
             {
                 try { if (UiActive) TickViz(); } catch { }
-                Thread.Sleep(40);
+                // while the speaker is being driven, animate less often so the timing-critical PWM loop is left alone
+                Thread.Sleep(Playing ? 70 : 40);
             }
         })
-        { IsBackground = true };
+        { IsBackground = true, Priority = ThreadPriority.BelowNormal };
         t.Start();
     }
 
@@ -2249,6 +2354,18 @@ static class Program
         VCenter(7, "an original hook · vibrato on the long notes", ConsoleColor.Gray);
     }
 
+    // first index whose StartSec >= startSec (events are sorted by start)
+    static int MidiLowerBound(MidiNoteEvent[] a, double startSec)
+    {
+        int lo = 0, hi = a.Length;
+        while (lo < hi)
+        {
+            int mid = (lo + hi) / 2;
+            if (a[mid].StartSec < startSec) lo = mid + 1; else hi = mid;
+        }
+        return lo;
+    }
+
     static void VizMidi(double pos)
     {
         bool isPlayingNow = pos >= 0;
@@ -2277,19 +2394,23 @@ static class Program
             for (int x = 0; x < rollW; x++)
                 VPut(x, 1 + r, '·', ConsoleColor.DarkGray);
 
-        List<MidiNoteEvent> snap;
-        lock (ActiveMidiNotes) snap = ActiveMidiNotes.ToList();
+        // read the shared sorted array directly (no per-frame copy => no GC pressure next to the PWM loop)
+        var snap = MidiView;
 
         int activeCount = 0;
-        if (isPlayingNow && snap.Count > 0)
+        if (isPlayingNow && snap.Length > 0)
         {
             double winStart = pos - 0.5;
             double winEnd = winStart + windowSec;
 
-            foreach (var ev in snap)
+            // notes last at most 8 s, so nothing that starts earlier than this can still be visible
+            for (int q = MidiLowerBound(snap, winStart - 8.2); q < snap.Length; q++)
             {
+                var ev = snap[q];
+                if (ev.StartSec > winEnd) break;
+
                 double evEnd = ev.StartSec + ev.DurationSec;
-                if (evEnd < winStart || ev.StartSec > winEnd) continue;
+                if (evEnd < winStart) continue;
 
                 int row = ev.IsPercussion
                     ? rollRows - 1
@@ -2307,7 +2428,7 @@ static class Program
         string statusLine = InputActive
             ? "type a .mid file path below + ENTER · leave blank + ENTER to skip"
             : isPlayingNow
-                ? $"playing full procedural MIDI ({pos:0.0}/{Math.Max(0.1, PlayDur):0.0}s) · active: {activeCount} · [S] STOP"
+                ? $"playing full procedural MIDI ({pos:0.0}/{Math.Max(0.1, PlayDur):0.0}s) · in file: {activeCount} · [S] STOP"
                 : LoadedMidiEvents.Count > 0
                     ? $"ready ({LoadedMidiDurationSec:0.0}s total) · [P] PLAY · [S] STOP · [ENTER] next"
                     : "waiting for a MIDI file path...";
@@ -2511,6 +2632,26 @@ static class Program
 
     // ---------------------------------------------------------------- playback
 
+    // The PWM loop is a busy, timing-critical loop. Run it on its own high-priority thread (not a thread-pool
+    // worker that the console/animation work can compete with) so the waveform timing stays steady.
+    static Task RunPwm(byte[] bytes, int rate)
+    {
+        var tcs = new TaskCompletionSource();
+        var th = new Thread(() =>
+        {
+            try { Thread.CurrentThread.Priority = ThreadPriority.Highest; } catch { }
+            try
+            {
+                SystemSpeakerUtility.PlayPCMSoundAsPWM(bytes, rate);
+                tcs.SetResult();
+            }
+            catch (Exception ex) { tcs.SetException(ex); }
+        })
+        { IsBackground = true, Name = "pwm-player" };
+        th.Start();
+        return tcs.Task;
+    }
+
     static void Play(float[] pcm, string? caption = null, float[]? speech = null, double speechStart = 0)
     {
         if (Quit || pcm.Length == 0) return;
@@ -2519,11 +2660,17 @@ static class Program
 
         if (!string.IsNullOrEmpty(caption)) SetCaption(caption, speech ?? pcm, speech == null ? 0 : speechStart);
 
+        // long clips: clean up once now so a blocking collection doesn't land in the middle of playback
+        if (pcm.Length > Rate * 8)
+        {
+            try { GC.Collect(2, GCCollectionMode.Forced, true, true); } catch { }
+        }
+
         PlayPcm = pcm;
         PlayDur = pcm.Length / (double)Rate;
         PlayT0 = Stopwatch.GetTimestamp();
         Playing = true;
-        var task = Task.Run(() => SystemSpeakerUtility.PlayPCMSoundAsPWM(bytes, PlayRate));
+        var task = RunPwm(bytes, PlayRate);
 
         if (!string.IsNullOrEmpty(caption) && !UiActive)
         {
